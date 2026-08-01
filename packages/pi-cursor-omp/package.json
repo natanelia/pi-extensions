@@ -1,0 +1,20 @@
+{
+  "name": "@nat/pi-cursor-omp",
+  "version": "0.1.0",
+  "description": "Pi provider adapter for Cursor models through OMP's Cursor harness.",
+  "license": "MIT",
+  "type": "module",
+  "files": [
+    "src",
+    "README.md"
+  ],
+  "pi": {
+    "extensions": [
+      "./src/index.ts"
+    ]
+  },
+  "peerDependencies": {
+    "@earendil-works/pi-ai": ">=0.83.0",
+    "@earendil-works/pi-coding-agent": ">=0.83.0"
+  }
+}
