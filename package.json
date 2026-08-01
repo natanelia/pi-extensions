@@ -24,6 +24,7 @@
     ]
   },
   "scripts": {
+    "postinstall": "node scripts/ensure-patched-dependencies.mjs",
     "typecheck": "tsc --noEmit",
     "test": "node --experimental-strip-types --test packages/pi-model-tps/test/model-tps.test.ts"
   },
@@ -35,6 +36,7 @@
     "@earendil-works/pi-ai": "^0.83.0",
     "@earendil-works/pi-coding-agent": "^0.83.0",
     "@types/node": "^22.19.19",
+    "brace-expansion": "5.0.9",
     "typescript": "^5.9.3"
   }
 }
