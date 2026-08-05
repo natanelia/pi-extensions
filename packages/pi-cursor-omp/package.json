@@ -1,17 +1,33 @@
 {
   "name": "@nat/pi-cursor-omp",
-  "version": "0.1.0",
-  "description": "Pi provider adapter for Cursor models through OMP's Cursor harness.",
+  "version": "0.2.0",
+  "description": "Native Cursor provider for Pi, ported from OMP's Cursor transport without requiring the omp binary.",
   "license": "MIT",
   "type": "module",
   "files": [
     "src",
-    "README.md"
+    "README.md",
+    "LICENSE.oh-my-pi"
   ],
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "test": "tsx --test test/*.test.ts"
+  },
   "pi": {
     "extensions": [
       "./src/index.ts"
     ]
+  },
+  "dependencies": {
+    "@bufbuild/protobuf": "^2.13.0"
+  },
+  "devDependencies": {
+    "@earendil-works/pi-agent-core": "^0.83.0",
+    "@earendil-works/pi-ai": "^0.83.0",
+    "@earendil-works/pi-coding-agent": "^0.83.0",
+    "@types/node": "^22.19.0",
+    "tsx": "^4.21.0",
+    "typescript": "^5.9.3"
   },
   "peerDependencies": {
     "@earendil-works/pi-ai": ">=0.83.0",

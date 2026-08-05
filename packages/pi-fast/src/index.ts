@@ -17,12 +17,12 @@ function updateStatus(ctx: ExtensionContext, enabled: boolean, model = ctx.model
 	const theme = ctx.ui.theme;
 
 	if (!supportsFast(model)) {
-		ctx.ui.setStatus(STATUS_KEY, theme.fg("dim", "⚡ fast n/a"));
+		ctx.ui.setStatus(STATUS_KEY, theme.fg("dim", "⚡ fast n/a"), { placement: "inline" });
 		return;
 	}
 
 	const text = enabled ? "⚡ fast on" : "⚡ fast off";
-	ctx.ui.setStatus(STATUS_KEY, theme.fg(enabled ? "success" : "dim", text));
+	ctx.ui.setStatus(STATUS_KEY, theme.fg(enabled ? "success" : "dim", text), { placement: "inline" });
 }
 
 export default function (pi: ExtensionAPI): void {

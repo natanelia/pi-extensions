@@ -233,7 +233,8 @@ export default function (pi: ExtensionAPI): void {
     if (!ctx.hasUI) return;
     ctx.ui.setStatus(
       MODEL_TPS_STATUS_KEY,
-      formatThemedTpsStatus(tracker.snapshot(selectedModelKey), ctx.ui.theme)
+      formatThemedTpsStatus(tracker.snapshot(selectedModelKey), ctx.ui.theme),
+      { placement: 'inline' }
     );
   };
 

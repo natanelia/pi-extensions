@@ -64,7 +64,7 @@ export default function (pi: ExtensionAPI) {
 		ctx.compact({
 			onError: (error) => {
 				compactionRequested = false;
-				notify(ctx, `Compaction failed: ${error.message}`, "error");
+				console.error(`Compaction failed: ${error.message}`);
 			},
 		});
 	};
@@ -76,6 +76,10 @@ export default function (pi: ExtensionAPI) {
 	});
 
 	pi.on("agent_end", (_event, ctx) => {
+		if (!ctx.sessionManager.getSessionFile()) {
+			return;
+		}
+
 		const usage = ctx.getContextUsage();
 		const currentTokens = usage?.tokens ?? null;
 		if (currentTokens === null) {
@@ -107,9 +111,9 @@ export default function (pi: ExtensionAPI) {
 		continuationUsed = true;
 		const continuation = {
 			customType: "compact-at-continuation",
-			content: [{ type: "text", text: CONTINUATION_MESSAGE }],
+			content: [{ type: "text" as const, text: CONTINUATION_MESSAGE }],
 			display: false,
-		} satisfies Parameters<ExtensionAPI["sendMessage"]>[0];
+		};
 		if (ctx.isIdle()) {
 			pi.sendMessage(continuation, { triggerTurn: true });
 		} else {

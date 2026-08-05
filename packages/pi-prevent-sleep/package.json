@@ -1,0 +1,18 @@
+{
+  "name": "@nat/pi-prevent-sleep",
+  "version": "0.1.0",
+  "description": "Pi extension that keeps macOS awake with caffeinate while the agent is working.",
+  "license": "MIT",
+  "type": "module",
+  "files": [
+    "src"
+  ],
+  "pi": {
+    "extensions": [
+      "./src/index.ts"
+    ]
+  },
+  "peerDependencies": {
+    "@earendil-works/pi-coding-agent": ">=0.83.0"
+  }
+}
