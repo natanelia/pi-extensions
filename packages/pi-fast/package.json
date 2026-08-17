@@ -4,6 +4,9 @@
   "description": "Pi extension for toggling OpenAI Codex priority service.",
   "license": "MIT",
   "type": "module",
+  "scripts": {
+    "test": "node --experimental-strip-types --test test/fast.test.ts"
+  },
   "files": [
     "src"
   ],

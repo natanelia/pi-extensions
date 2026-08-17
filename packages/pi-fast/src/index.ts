@@ -13,6 +13,15 @@ function supportsFast(model: ModelIdentity | undefined): boolean {
 	return model?.provider === CODEX_PROVIDER && model.api === CODEX_API;
 }
 
+export function resolveFastMode(enabled: boolean, args: string): boolean | undefined {
+	const mode = args.trim().toLowerCase();
+
+	if (mode === "") return !enabled;
+	if (mode === "on") return true;
+	if (mode === "off") return false;
+	return undefined;
+}
+
 function updateStatus(ctx: ExtensionContext, enabled: boolean, model = ctx.model): void {
 	const theme = ctx.ui.theme;
 
@@ -35,20 +44,14 @@ export default function (pi: ExtensionAPI): void {
 				.filter((option) => option.startsWith(prefix.trim().toLowerCase()))
 				.map((value) => ({ value, label: value })),
 		handler: async (args, ctx) => {
-			const mode = args.trim().toLowerCase();
+			const nextEnabled = resolveFastMode(enabled, args);
 
-			if (mode !== "on" && mode !== "off") {
-				if (mode !== "") {
-					ctx.ui.notify("Usage: /fast on | /fast off", "warning");
-					return;
-				}
-
-				updateStatus(ctx, enabled);
-				ctx.ui.notify(`Fast mode is ${enabled ? "on" : "off"}.`, "info");
+			if (nextEnabled === undefined) {
+				ctx.ui.notify("Usage: /fast [on | off]", "warning");
 				return;
 			}
 
-			enabled = mode === "on";
+			enabled = nextEnabled;
 			updateStatus(ctx, enabled);
 
 			if (enabled && !supportsFast(ctx.model)) {
@@ -56,7 +59,7 @@ export default function (pi: ExtensionAPI): void {
 				return;
 			}
 
-			ctx.ui.notify(`Fast mode turned ${mode}.`, "info");
+			ctx.ui.notify(`Fast mode turned ${enabled ? "on" : "off"}.`, "info");
 		},
 	});
 
