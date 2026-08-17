@@ -13,6 +13,8 @@ A collection of Pi extensions.
 
 ## Install
 
+Requires Pi 0.84.0 or newer.
+
 Install all extensions globally:
 
 ```bash
