@@ -1,0 +1,22 @@
+{
+  "name": "@nat/pi-subagent",
+  "version": "0.1.0",
+  "description": "Lean explore, implement, and audit subagents for Pi.",
+  "license": "MIT",
+  "type": "module",
+  "files": [
+    "src",
+    "README.md"
+  ],
+  "pi": {
+    "extensions": [
+      "./src/index.ts"
+    ]
+  },
+  "peerDependencies": {
+    "@earendil-works/pi-ai": ">=0.83.0",
+    "@earendil-works/pi-coding-agent": ">=0.83.0",
+    "@earendil-works/pi-tui": ">=0.83.0",
+    "typebox": ">=1.3.0"
+  }
+}
