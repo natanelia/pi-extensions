@@ -11,10 +11,10 @@ import {
 	type SimpleStreamOptions,
 } from "@earendil-works/pi-ai";
 import { getAgentDir, type ExtensionAPI, type ProviderModelConfig } from "@earendil-works/pi-coding-agent";
-import { discoverCursorModels } from "./catalog.js";
+import { consolidateCursorModels, discoverCursorModels } from "./catalog.js";
 import { kCursorExecResolved, kStreamingBlockKind } from "./cursor/block-symbols.js";
 import { CURSOR_API_URL, streamCursor } from "./cursor/provider.js";
-import type { Context as CursorContext } from "./cursor/types.js";
+import type { Context as CursorContext, CursorModelIds, CursorThinkingLevel, Model as CursorModel } from "./cursor/types.js";
 import { fitCursorHistory } from "./history-budget.js";
 import { isObject, stringValue } from "./json.js";
 import { loginCursor, refreshCursorToken } from "./oauth.js";
@@ -38,7 +38,11 @@ const fallbackModels: ProviderModelConfig[] = [
 	},
 ];
 
-function storedModel(model: ProviderModelConfig): Model<"cursor-agent"> {
+type CursorProviderModelConfig = ProviderModelConfig & {
+	cursorModelIds?: CursorModelIds;
+};
+
+function storedModel(model: CursorProviderModelConfig): CursorModel<"cursor-agent"> {
 	const { api: _api, baseUrl: _baseUrl, compat: _compat, headers: _headers, ...fields } = model;
 	return {
 		...fields,
@@ -48,7 +52,8 @@ function storedModel(model: ProviderModelConfig): Model<"cursor-agent"> {
 	};
 }
 
-function modelConfig(model: Model<Api>): ProviderModelConfig {
+function modelConfig(model: Model<Api>): CursorProviderModelConfig {
+	const cursorModel = model as CursorModel<Api>;
 	return {
 		id: model.id,
 		name: model.name,
@@ -58,7 +63,27 @@ function modelConfig(model: Model<Api>): ProviderModelConfig {
 		cost: model.cost,
 		contextWindow: model.contextWindow,
 		maxTokens: model.maxTokens,
+		...(cursorModel.cursorModelIds ? { cursorModelIds: cursorModel.cursorModelIds } : {}),
 	};
+}
+
+const THINKING_LEVEL_ORDER: Exclude<CursorThinkingLevel, "off">[] = ["minimal", "low", "medium", "high", "xhigh", "max"];
+
+function requestModelId(model: Model<Api>, reasoning?: string): string | undefined {
+	const cursorModel = model as CursorModel<Api>;
+	if (!cursorModel.cursorModelIds) return cursorModel.requestModelId;
+	if (reasoning && reasoning !== "off") {
+		const exact = cursorModel.cursorModelIds.efforts[reasoning as Exclude<CursorThinkingLevel, "off">];
+		if (exact) return exact;
+		const requestedIndex = THINKING_LEVEL_ORDER.indexOf(reasoning as Exclude<CursorThinkingLevel, "off">);
+		for (let distance = 1; distance < THINKING_LEVEL_ORDER.length; distance++) {
+			const lower = THINKING_LEVEL_ORDER[requestedIndex - distance];
+			if (lower && cursorModel.cursorModelIds.efforts[lower]) return cursorModel.cursorModelIds.efforts[lower];
+			const higher = THINKING_LEVEL_ORDER[requestedIndex + distance];
+			if (higher && cursorModel.cursorModelIds.efforts[higher]) return cursorModel.cursorModelIds.efforts[higher];
+		}
+	}
+	return cursorModel.cursorModelIds.default;
 }
 
 const CURSOR_CONTEXT_RESERVE_TOKENS = 16_384;
@@ -126,8 +151,13 @@ function streamNative(
 	const { compat: _compat, ...modelFields } = model;
 	const executableNames = installResolvedToolReplay(context.tools);
 	const resolvedToolCallIds = new Set<string>();
+	const selectedRequestModelId = requestModelId(model, options?.reasoning);
 	const native = streamCursor(
-		{ ...modelFields, api: "cursor-agent" },
+		{
+			...modelFields,
+			api: "cursor-agent",
+			...(selectedRequestModelId ? { requestModelId: selectedRequestModelId } : {}),
+		},
 		cursorContext(model, context),
 		{
 			...options,
@@ -175,7 +205,7 @@ export default async function register(pi: ExtensionAPI): Promise<void> {
 		streamSimple: streamNative,
 		refreshModels: async (context) => {
 			const cached = await context.store.read();
-			const cachedModels = cached?.models.map(modelConfig) ?? [];
+			const cachedModels = consolidateCursorModels(cached?.models.map(modelConfig) ?? []);
 			if (!context.allowNetwork || context.credential?.type !== "oauth") {
 				return cachedModels.length > 0 ? cachedModels : fallbackModels;
 			}

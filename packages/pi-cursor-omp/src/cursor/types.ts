@@ -61,9 +61,19 @@ type DeveloperMessage = {
 	timestamp: number;
 };
 
+export type CursorThinkingLevel = "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max";
+
+export type CursorModelIds = {
+	/** Model ID to use when reasoning is disabled or no effort was selected. */
+	default: string;
+	/** Model IDs advertised by Cursor for each available reasoning effort. */
+	efforts: Partial<Record<Exclude<CursorThinkingLevel, "off">, string>>;
+};
+
 export type Model<TApi extends Api> = PiModel<TApi> & {
 	requestModelId?: string;
 	cursorMaxMode?: boolean;
+	cursorModelIds?: CursorModelIds;
 };
 export type Message = PiMessage | DeveloperMessage;
 export type Context = Omit<PiContext, "systemPrompt" | "messages"> & {

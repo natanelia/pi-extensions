@@ -24,13 +24,13 @@ List current models:
 pi --list-models cursor
 ```
 
-Select an exact Cursor model ID, for example:
+Select a Cursor model by its base ID, for example:
 
 ```sh
-pi --model cursor/gpt-5.6-sol-medium
+pi --model cursor/gpt-5.6-luna
 ```
 
-Cursor currently exposes separate model IDs for reasoning efforts, such as `-low`, `-medium`, `-high`, and `-xhigh`.
+When Cursor exposes separate IDs for reasoning efforts (such as `-low`, `-medium`, `-high`, and `-xhigh`), the extension presents them as one model. Choose the effort with Pi's thinking-level control; the corresponding Cursor model ID is selected when sending the request.
 
 ## Debugging
 

@@ -7,11 +7,47 @@ import {
 	type ModelDetails,
 } from "./cursor/agent_pb.js";
 import { CURSOR_API_URL, CURSOR_CLIENT_VERSION } from "./cursor/provider.js";
+import type { CursorModelIds } from "./cursor/types.js";
 
 const MODELS_PATH = "/agent.v1.AgentService/GetUsableModels";
 const DEFAULT_CONTEXT_WINDOW = 200_000;
 const DEFAULT_MAX_TOKENS = 64_000;
 const MULTIMODAL_MODEL = /claude|gemini|gpt-|codex/i;
+const EFFORT_ORDER = ["minimal", "low", "medium", "high", "xhigh", "max"] as const;
+type CursorEffort = (typeof EFFORT_ORDER)[number];
+type CursorVariantEffort = CursorEffort | "none";
+
+function effortVariant(modelId: string): { base: string; effort: CursorVariantEffort } | undefined {
+	const match = /^(.*?)[-_](minimal|low|medium|high|xhigh|max|none|extra-high)$/i.exec(modelId);
+	if (!match?.[1]) return undefined;
+	const suffix = match[2].toLowerCase();
+	return { base: match[1], effort: suffix === "extra-high" ? "xhigh" : suffix as CursorVariantEffort };
+}
+
+function stripEffortSuffix(name: string): string {
+	return name.replace(/(?:[\s_-]+|\()(?:minimal|low|medium|high|xhigh|max|none|extra-high)\)?$/i, "").trim() || name;
+}
+
+function nearestEffort(available: ReadonlySet<CursorEffort>, target: CursorEffort): CursorEffort | undefined {
+	const targetIndex = EFFORT_ORDER.indexOf(target);
+	for (let distance = 0; distance < EFFORT_ORDER.length; distance++) {
+		const lower = EFFORT_ORDER[targetIndex - distance];
+		if (lower && available.has(lower)) return lower;
+		const higher = EFFORT_ORDER[targetIndex + distance];
+		if (higher && available.has(higher)) return higher;
+	}
+	return undefined;
+}
+
+function thinkingLevelMap(
+	available: ReadonlySet<CursorEffort>,
+	hasNone: boolean,
+): NonNullable<ProviderModelConfig["thinkingLevelMap"]> {
+	return {
+		off: hasNone ? "off" : null,
+		...Object.fromEntries(EFFORT_ORDER.map((effort) => [effort, available.has(effort) ? effort : null])),
+	} as NonNullable<ProviderModelConfig["thinkingLevelMap"]>;
+}
 
 function connectBody(payload: Uint8Array): Uint8Array {
 	if (payload.length < 5) return payload;
@@ -98,10 +134,69 @@ function normalizeModel(model: ModelDetails): ProviderModelConfig | undefined {
 	};
 }
 
+/** Collapse Cursor's `model-effort` entries into one model with selectable efforts. */
+export function consolidateCursorModels(models: ProviderModelConfig[]): ProviderModelConfig[] {
+	const byId = new Map(models.map((model) => [model.id, model]));
+	const families = new Map<string, ProviderModelConfig[]>();
+	for (const model of models) {
+		const variant = effortVariant(model.id);
+		if (!variant) continue;
+		const family = families.get(variant.base) ?? [];
+		family.push(model);
+		families.set(variant.base, family);
+	}
+
+	const consolidated = new Map<string, ProviderModelConfig>();
+	const consumed = new Set<string>();
+	for (const [base, variants] of families) {
+		const baseModel = byId.get(base);
+		const family = baseModel ? [baseModel, ...variants] : variants;
+		if (family.length < 2) continue;
+
+		const variantByEffort = new Map<CursorVariantEffort, ProviderModelConfig>();
+		for (const model of variants) {
+			const variant = effortVariant(model.id);
+			if (variant && !variantByEffort.has(variant.effort)) variantByEffort.set(variant.effort, model);
+		}
+		const available = new Set<CursorEffort>(EFFORT_ORDER.filter((effort) => variantByEffort.has(effort)));
+		const noneModel = variantByEffort.get("none");
+		const defaultModel = noneModel ?? baseModel ?? variantByEffort.get(nearestEffort(available, "medium") ?? "medium") ?? variants[0];
+		if (!defaultModel) continue;
+
+		const efforts: CursorModelIds["efforts"] = {};
+		for (const effort of EFFORT_ORDER) {
+			const variant = variantByEffort.get(effort);
+			if (variant) efforts[effort] = variant.id;
+		}
+		const mergedInput = [...new Set(family.flatMap((model) => model.input))] as ("text" | "image")[];
+		const canonical: ProviderModelConfig & { cursorModelIds: CursorModelIds } = {
+			...defaultModel,
+			id: base,
+			name: stripEffortSuffix(defaultModel.name),
+			reasoning: true,
+			thinkingLevelMap: thinkingLevelMap(available, noneModel !== undefined),
+			input: mergedInput,
+			contextWindow: Math.max(...family.map((model) => model.contextWindow)),
+			maxTokens: Math.max(...family.map((model) => model.maxTokens)),
+			cursorModelIds: {
+				default: noneModel?.id ?? baseModel?.id ?? defaultModel.id,
+				efforts,
+			},
+		};
+		consolidated.set(canonical.id, canonical);
+		for (const model of family) consumed.add(model.id);
+	}
+
+	for (const model of models) {
+		if (!consumed.has(model.id)) consolidated.set(model.id, model);
+	}
+	return [...consolidated.values()].sort((left, right) => left.id.localeCompare(right.id));
+}
+
 export async function discoverCursorModels(accessToken: string, signal?: AbortSignal): Promise<ProviderModelConfig[]> {
 	const payload = await requestModels(accessToken, signal);
 	const response = fromBinary(GetUsableModelsResponseSchema, connectBody(payload));
 	const models = response.models.map(normalizeModel).filter((model): model is ProviderModelConfig => model !== undefined);
 	if (models.length === 0) throw new Error("Cursor returned no usable models");
-	return [...new Map(models.map((model) => [model.id, model])).values()].sort((left, right) => left.id.localeCompare(right.id));
+	return consolidateCursorModels([...new Map(models.map((model) => [model.id, model])).values()]);
 }
