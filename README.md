@@ -6,7 +6,8 @@ A collection of Pi extensions.
 
 - `@nat/pi-cursor-omp` — native Cursor provider for Pi (no `omp` binary required).
 - `@nat/pi-compact-at` — automatic compaction at a configurable token threshold.
-- `@nat/pi-fast` — OpenAI Codex priority-service toggle via `/fast on|off`.
+- `@nat/pi-fast` — OpenAI Codex priority-service toggle via `/fast` or `/fast on|off`.
+- `@nat/pi-subagent` — lean `explore`, `implement`, and `audit` delegation.
 - `@nat/pi-model-tps` — inline model throughput display in tokens per second.
 - `@nat/pi-prevent-sleep` — keep macOS awake with `caffeinate` while the agent is working.
 
@@ -26,12 +27,26 @@ pi install -l git:github.com/natanelia/pi-extensions
 
 Reload Pi with `/reload` after installation.
 
+### Subagent delegation
+
+Ask the root model naturally, for example:
+
+```text
+Use the explore subagent to trace the authentication flow. Do not edit files.
+```
+
+The available roles are `explore` (read-only investigation), `implement`
+(bounded implementation; runs alone), and `audit` (independent review). Up to
+three independent read-only tasks may run in parallel. See
+[`packages/pi-subagent/README.md`](./packages/pi-subagent/README.md) for the
+full task contract.
+
 ## Usage
 
 - `/login cursor` authenticates the native Cursor provider when needed.
 - `/compact-at` shows the automatic compaction threshold.
 - `/compact-at <tokens>` changes it. The setting is stored in `~/.pi/agent/compact-at.json`.
-- `/fast on` and `/fast off` toggle OpenAI Codex priority service.
+- `/fast` toggles OpenAI Codex priority service; `/fast on` and `/fast off` set it explicitly.
 - Set `MODEL_TPS_WINDOW_SIZE` to control the number of completions used for the throughput window.
 - `prevent-sleep` starts automatically on `agent_start` and stops when the agent is idle.
 

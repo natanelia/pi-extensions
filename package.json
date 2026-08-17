@@ -20,6 +20,7 @@
       "./packages/pi-cursor-omp/src/index.ts",
       "./packages/pi-compact-at/src/index.ts",
       "./packages/pi-fast/src/index.ts",
+      "./packages/pi-subagent/src/index.ts",
       "./packages/pi-model-tps/src/index.ts",
       "./packages/pi-prevent-sleep/src/index.ts"
     ]
@@ -27,7 +28,7 @@
   "scripts": {
     "postinstall": "node scripts/ensure-patched-dependencies.mjs",
     "typecheck": "tsc --noEmit",
-    "test": "node --experimental-strip-types --test packages/pi-model-tps/test/model-tps.test.ts && npm run test -w @nat/pi-cursor-omp"
+    "test": "node --experimental-strip-types --test packages/pi-model-tps/test/model-tps.test.ts packages/pi-compact-at/test/threshold.test.ts && npm run test -w @nat/pi-fast && npm run test -w @nat/pi-cursor-omp"
   },
   "peerDependencies": {
     "@earendil-works/pi-ai": ">=0.83.0",
@@ -36,8 +37,10 @@
   "devDependencies": {
     "@earendil-works/pi-ai": "^0.83.0",
     "@earendil-works/pi-coding-agent": "^0.83.0",
+    "@earendil-works/pi-tui": "^0.83.0",
     "@types/node": "^22.19.19",
     "brace-expansion": "5.0.9",
+    "typebox": "^1.3.0",
     "typescript": "^5.9.3"
   },
   "overrides": {
