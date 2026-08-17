@@ -2,11 +2,16 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { getAgentDir } from "@earendil-works/pi-coding-agent";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import {
+	hasCrossedCompactionThreshold,
+	POST_COMPACTION_TOKEN_SENTINEL,
+} from "./threshold.ts";
 
 const DEFAULT_THRESHOLD_TOKENS = 128_000;
 const CONFIG_FILE = "compact-at.json";
 const CONTINUATION_MESSAGE =
 	"Continue the task from the compacted summary. If it is already complete, do not repeat completed actions.";
+const LOADED_KEY = Symbol.for("@nat/pi-compact-at.loaded");
 
 interface CompactConfig {
 	thresholdTokens: number;
@@ -40,13 +45,27 @@ function loadThreshold(configPath: string): number {
 	return DEFAULT_THRESHOLD_TOKENS;
 }
 
-function saveThreshold(configPath: string, thresholdTokens: number): void {
+function saveThreshold(configPath: string, thresholdTokens: number): number {
 	mkdirSync(getAgentDir(), { recursive: true });
 	const config: CompactConfig = { thresholdTokens };
 	writeFileSync(configPath, `${JSON.stringify(config, null, 2)}\n`, "utf-8");
+	return thresholdTokens;
+}
+
+function markLoaded(): boolean {
+	const globals = globalThis as Record<symbol, unknown>;
+	if (globals[LOADED_KEY]) {
+		return false;
+	}
+	globals[LOADED_KEY] = true;
+	return true;
 }
 
 export default function (pi: ExtensionAPI) {
+	if (!markLoaded()) {
+		return;
+	}
+
 	const configPath = join(getAgentDir(), CONFIG_FILE);
 	let thresholdTokens = loadThreshold(configPath);
 	let previousTokens: number | null | undefined;
@@ -86,9 +105,11 @@ export default function (pi: ExtensionAPI) {
 			return;
 		}
 
-		const crossedThreshold =
-			currentTokens > thresholdTokens &&
-			(previousTokens === undefined || previousTokens === null || previousTokens <= thresholdTokens);
+		const crossedThreshold = hasCrossedCompactionThreshold(
+			currentTokens,
+			thresholdTokens,
+			previousTokens,
+		);
 		previousTokens = currentTokens;
 		if (!crossedThreshold || compactionRequested) {
 			return;
@@ -103,7 +124,9 @@ export default function (pi: ExtensionAPI) {
 		}
 
 		compactionRequested = false;
-		previousTokens = undefined;
+		// Stay above the threshold until the next observed usage sample so a
+		// still-large post-compact session does not immediately compact again.
+		previousTokens = POST_COMPACTION_TOKEN_SENTINEL;
 		if (continuationUsed) {
 			return;
 		}
@@ -142,8 +165,7 @@ export default function (pi: ExtensionAPI) {
 			}
 
 			try {
-				saveThreshold(configPath, nextThreshold);
-				thresholdTokens = nextThreshold;
+				thresholdTokens = saveThreshold(configPath, nextThreshold);
 				previousTokens = undefined;
 				notify(ctx, `Automatic compaction threshold set to ${nextThreshold.toLocaleString()} tokens`, "info");
 			} catch (error) {
@@ -153,3 +175,5 @@ export default function (pi: ExtensionAPI) {
 		},
 	});
 }
+
+export { hasCrossedCompactionThreshold, POST_COMPACTION_TOKEN_SENTINEL } from "./threshold.ts";
