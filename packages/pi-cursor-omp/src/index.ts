@@ -204,14 +204,16 @@ export default async function register(pi: ExtensionAPI): Promise<void> {
 		models,
 		streamSimple: streamNative,
 		refreshModels: async (context) => {
-			const cached = await context.store.read();
+			const cached = context.stored;
 			const cachedModels = consolidateCursorModels(cached?.models.map(modelConfig) ?? []);
 			if (!context.allowNetwork || context.credential?.type !== "oauth") {
 				return cachedModels.length > 0 ? cachedModels : fallbackModels;
 			}
 			const models = await discoverCursorModels(context.credential.access, context.signal);
-			if (!context.signal?.aborted) {
-				await context.store.write({ models: models.map(storedModel), checkedAt: Date.now() });
+			if (!context.signal.aborted) {
+				await context.publish({
+					persist: { models: models.map(storedModel), checkedAt: Date.now() },
+				});
 			}
 			return models;
 		},
