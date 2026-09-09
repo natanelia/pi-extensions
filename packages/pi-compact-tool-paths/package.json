@@ -1,0 +1,21 @@
+{
+  "name": "@nat/pi-compact-tool-paths",
+  "version": "0.1.0",
+  "description": "Pi extension for shortening workspace paths in tool-call history.",
+  "license": "MIT",
+  "type": "module",
+  "files": [
+    "src"
+  ],
+  "pi": {
+    "extensions": [
+      "./src/index.ts"
+    ]
+  },
+  "peerDependencies": {
+    "@earendil-works/pi-coding-agent": ">=0.84.0"
+  },
+  "scripts": {
+    "test": "node --experimental-strip-types --test test/*.test.ts"
+  }
+}
