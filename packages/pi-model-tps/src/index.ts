@@ -188,32 +188,21 @@ function clampSampleCount(sampleCount: number, windowSize: number): number {
     : 0;
 }
 
-export function formatTpsStatus(snapshot: ModelTpsSnapshot): string {
-  const sampleCount = clampSampleCount(
-    snapshot.sampleCount,
-    snapshot.windowSize
-  );
+export function formatTpsStatus(snapshot: ModelTpsSnapshot): string | undefined {
   const rate = snapshot.tokensPerSecond;
-  const value =
-    rate !== undefined && Number.isFinite(rate) && rate > 0
-      ? `${rate.toFixed(1)} tok/s`
-      : 'TPS —';
-  const status = `⚡ ${value} · ${sampleCount}/${snapshot.windowSize}`;
-  return snapshot.working ? `${status} · working` : status;
+  if (rate === undefined || !Number.isFinite(rate) || rate <= 0) {
+    return undefined;
+  }
+  return `${Math.round(rate)}t/s`;
 }
 
 export function formatThemedTpsStatus(
   snapshot: ModelTpsSnapshot,
   theme: ModelTpsTheme
-): string {
+): string | undefined {
   const status = formatTpsStatus(snapshot);
+  if (status === undefined) return undefined;
   if (snapshot.working) return theme.fg('warning', status);
-  if (
-    snapshot.tokensPerSecond === undefined ||
-    !Number.isFinite(snapshot.tokensPerSecond) ||
-    snapshot.tokensPerSecond <= 0
-  )
-    return theme.fg('muted', status);
   if (
     clampSampleCount(snapshot.sampleCount, snapshot.windowSize) >=
     snapshot.windowSize

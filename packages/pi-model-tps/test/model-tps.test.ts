@@ -305,52 +305,51 @@ test('applies state-aware theme styling for custom windows', () => {
       },
       theme
     ),
-    '<muted>⚡ TPS — · 0/5</muted>'
+    undefined
   );
   assert.equal(
     formatThemedTpsStatus(
       { sampleCount: 1, windowSize: 5, tokensPerSecond: 42, working: false },
       theme
     ),
-    '<accent>⚡ 42.0 tok/s · 1/5</accent>'
+    '<accent>42t/s</accent>'
   );
   assert.equal(
     formatThemedTpsStatus(
       { sampleCount: 5, windowSize: 5, tokensPerSecond: 42, working: false },
       theme
     ),
-    '<success>⚡ 42.0 tok/s · 5/5</success>'
+    '<success>42t/s</success>'
   );
   assert.equal(
     formatThemedTpsStatus(
       { sampleCount: 5, windowSize: 5, tokensPerSecond: 42, working: true },
       theme
     ),
-    '<warning>⚡ 42.0 tok/s · 5/5 · working</warning>'
+    '<warning>42t/s</warning>'
   );
   assert.equal(
     formatThemedTpsStatus(
       { sampleCount: 2, windowSize: 3, tokensPerSecond: 42, working: false },
       theme
     ),
-    '<accent>⚡ 42.0 tok/s · 2/3</accent>'
+    '<accent>42t/s</accent>'
   );
   assert.equal(
     formatThemedTpsStatus(
       { sampleCount: 3, windowSize: 3, tokensPerSecond: 42, working: false },
       theme
     ),
-    '<success>⚡ 42.0 tok/s · 3/3</success>'
+    '<success>42t/s</success>'
   );
   assert.equal(
     formatThemedTpsStatus(
       { sampleCount: 99, windowSize: 3, tokensPerSecond: 42, working: false },
       theme
     ),
-    '<success>⚡ 42.0 tok/s · 3/3</success>'
+    '<success>42t/s</success>'
   );
   assert.deepEqual(colors, [
-    'muted',
     'accent',
     'success',
     'warning',
@@ -364,7 +363,7 @@ test('formats empty, partial, full-window, and working HUD states', () => {
   const tracker = new ModelTpsTracker();
   const modelKey = getModelKey('openai', 'gpt-5');
 
-  assert.equal(formatTpsStatus(tracker.snapshot(modelKey)), '⚡ TPS — · 0/5');
+  assert.equal(formatTpsStatus(tracker.snapshot(modelKey)), undefined);
   assert.equal(
     formatTpsStatus({
       sampleCount: 0,
@@ -372,7 +371,7 @@ test('formats empty, partial, full-window, and working HUD states', () => {
       tokensPerSecond: Number.NaN,
       working: false,
     }),
-    '⚡ TPS — · 0/5'
+    undefined
   );
   assert.equal(
     formatTpsStatus({
@@ -381,14 +380,11 @@ test('formats empty, partial, full-window, and working HUD states', () => {
       tokensPerSecond: Number.POSITIVE_INFINITY,
       working: false,
     }),
-    '⚡ TPS — · 0/5'
+    undefined
   );
 
   completeSample(tracker, 'openai', 'gpt-5', 42, 0, 1_000);
-  assert.equal(
-    formatTpsStatus(tracker.snapshot(modelKey)),
-    '⚡ 42.0 tok/s · 1/5'
-  );
+  assert.equal(formatTpsStatus(tracker.snapshot(modelKey)), '42t/s');
 
   for (let sample = 0; sample < 4; sample++) {
     completeSample(
@@ -400,14 +396,18 @@ test('formats empty, partial, full-window, and working HUD states', () => {
       10_000
     );
   }
-  assert.equal(
-    formatTpsStatus(tracker.snapshot(modelKey)),
-    '⚡ 42.3 tok/s · 5/5'
-  );
+  assert.equal(formatTpsStatus(tracker.snapshot(modelKey)), '42t/s');
 
   tracker.startRequest('openai', 'gpt-5', 20_000);
+  assert.equal(formatTpsStatus(tracker.snapshot(modelKey)), '42t/s');
+
   assert.equal(
-    formatTpsStatus(tracker.snapshot(modelKey)),
-    '⚡ 42.3 tok/s · 5/5 · working'
+    formatTpsStatus({
+      sampleCount: 1,
+      windowSize: 5,
+      tokensPerSecond: 100,
+      working: false,
+    }),
+    '100t/s'
   );
 });
