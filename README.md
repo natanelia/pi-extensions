@@ -2,14 +2,19 @@
 
 A collection of Pi extensions.
 
+> [!CAUTION]
+> **`@nat/pi-antigravity` can put your Google account at risk.** It is an unofficial integration, and Google may suspend or permanently ban the account you use with it. Install or use it only if you accept the risk of losing that account. See its [package warning](./packages/pi-antigravity/README.md) before signing in.
+
 ## Included extensions
 
+- `@nat/pi-antigravity` — unofficial Google Antigravity provider with a risk of account suspension or ban.
 - `@nat/pi-cursor-omp` — native Cursor provider for Pi (no `omp` binary required).
 - `@nat/pi-compact-at` — automatic compaction at a configurable token threshold.
 - `@nat/pi-fast` — OpenAI Codex priority-service toggle via `/fast` or `/fast on|off`.
 - `@nat/pi-subagent` — lean `explore`, `implement`, and `audit` delegation.
 - `@nat/pi-model-tps` — inline model throughput display in tokens per second.
 - `@nat/pi-prevent-sleep` — keep macOS awake with `caffeinate` while the agent is working.
+- `@nat/pi-compact-tool-paths` — shorten workspace paths in tool-call history.
 
 ## Install
 
