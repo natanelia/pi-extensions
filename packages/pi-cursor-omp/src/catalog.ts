@@ -6,7 +6,7 @@ import {
 	GetUsableModelsResponseSchema,
 	type ModelDetails,
 } from "./cursor/agent_pb.js";
-import { CURSOR_API_URL, CURSOR_CLIENT_VERSION } from "./cursor/provider.js";
+import { CURSOR_API_URL, CURSOR_CLIENT_VERSION } from "./cursor/endpoint.js";
 import type { CursorModelIds } from "./cursor/types.js";
 
 const MODELS_PATH = "/agent.v1.AgentService/GetUsableModels";

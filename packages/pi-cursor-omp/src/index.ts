@@ -11,9 +11,8 @@ import {
 	type SimpleStreamOptions,
 } from "@earendil-works/pi-ai";
 import { getAgentDir, type ExtensionAPI, type ProviderModelConfig } from "@earendil-works/pi-coding-agent";
-import { consolidateCursorModels, discoverCursorModels } from "./catalog.js";
 import { kCursorExecResolved, kStreamingBlockKind } from "./cursor/block-symbols.js";
-import { CURSOR_API_URL, streamCursor } from "./cursor/provider.js";
+import { CURSOR_API_URL } from "./cursor/endpoint.js";
 import type { Context as CursorContext, CursorModelIds, CursorThinkingLevel, Model as CursorModel } from "./cursor/types.js";
 import { fitCursorHistory } from "./history-budget.js";
 import { isObject, stringValue } from "./json.js";
@@ -24,7 +23,10 @@ import {
 	recordResolvedToolResult,
 	takeResolvedToolError,
 } from "./resolved-tool-traces.js";
-import { createCursorExecHandlers } from "./tool-bridge.js";
+
+// The protobuf client (agent_pb.ts, ~20k lines) and the provider cost ~1.2s to
+// parse, so they load on first use instead of at startup.
+const loadCatalog = () => import("./catalog.js");
 
 const fallbackModels: ProviderModelConfig[] = [
 	{
@@ -152,40 +154,64 @@ function streamNative(
 	const executableNames = installResolvedToolReplay(context.tools);
 	const resolvedToolCallIds = new Set<string>();
 	const selectedRequestModelId = requestModelId(model, options?.reasoning);
-	const native = streamCursor(
-		{
-			...modelFields,
-			api: "cursor-agent",
-			...(selectedRequestModelId ? { requestModelId: selectedRequestModelId } : {}),
-		},
-		cursorContext(model, context),
-		{
-			...options,
-			conversationId: options?.sessionId,
-			execHandlers: createCursorExecHandlers(process.cwd(), context),
-			onToolResult: async (result) => {
-				if (!executableNames.has(result.toolName)) return result;
-				resolvedToolCallIds.add(result.toolCallId);
-				return recordResolvedToolResult(result);
-			},
-		},
-	);
 	void (async () => {
+		const [{ streamCursor }, { createCursorExecHandlers }] = await Promise.all([
+			import("./cursor/provider.js"),
+			import("./tool-bridge.js"),
+		]);
+		const native = streamCursor(
+			{
+				...modelFields,
+				api: "cursor-agent",
+				...(selectedRequestModelId ? { requestModelId: selectedRequestModelId } : {}),
+			},
+			cursorContext(model, context),
+			{
+				...options,
+				conversationId: options?.sessionId,
+				execHandlers: createCursorExecHandlers(process.cwd(), context),
+				onToolResult: async (result) => {
+					if (!executableNames.has(result.toolName)) return result;
+					resolvedToolCallIds.add(result.toolCallId);
+					return recordResolvedToolResult(result);
+				},
+			},
+		);
 		for await (const event of native) {
 			const visible = visibleEvent(event, executableNames);
 			if (visible) output.push(visible);
 			if (event.type === "error") discardResolvedToolResults(resolvedToolCallIds);
 		}
-	})();
+	})().catch((error) => {
+		console.error("[cursor] stream failed to start:", error);
+		output.end();
+	});
 	return output;
 }
 
+async function storedModels(): Promise<ProviderModelConfig[]> {
+	try {
+		const store: unknown = JSON.parse(await readFile(join(getAgentDir(), "models-store.json"), "utf8"));
+		if (!isObject(store) || !isObject(store.cursor)) return [];
+		const models = store.cursor.models;
+		if (!Array.isArray(models)) return [];
+		return models.map((model) => modelConfig(model as unknown as Model<Api>));
+	} catch {
+		return [];
+	}
+}
+
 async function initialModels(): Promise<ProviderModelConfig[]> {
+	// Models persisted by refreshModels are good enough to boot with; discovering
+	// over the network here would block startup on an HTTP/2 round trip.
+	const stored = await storedModels();
+	if (stored.length > 0) return stored;
 	try {
 		const auth: unknown = JSON.parse(await readFile(join(getAgentDir(), "auth.json"), "utf8"));
 		if (!isObject(auth) || !isObject(auth.cursor)) return fallbackModels;
 		const accessToken = stringValue(auth.cursor, "access");
-		return accessToken ? await discoverCursorModels(accessToken) : fallbackModels;
+		if (!accessToken) return fallbackModels;
+		return await (await loadCatalog()).discoverCursorModels(accessToken);
 	} catch {
 		return fallbackModels;
 	}
@@ -204,6 +230,7 @@ export default async function register(pi: ExtensionAPI): Promise<void> {
 		models,
 		streamSimple: streamNative,
 		refreshModels: async (context) => {
+			const { consolidateCursorModels, discoverCursorModels } = await loadCatalog();
 			const cached = context.stored;
 			const cachedModels = consolidateCursorModels(cached?.models.map(modelConfig) ?? []);
 			if (!context.allowNetwork || context.credential?.type !== "oauth") {
