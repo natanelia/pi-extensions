@@ -9,7 +9,7 @@ const CODEX_PROVIDER = "openai-codex";
 const CODEX_API = "openai-codex-responses";
 const STATUS_KEY = "fast-mode";
 
-function supportsFast(model: ModelIdentity | undefined): boolean {
+export function supportsFast(model: ModelIdentity | undefined): boolean {
 	return model?.provider === CODEX_PROVIDER && model.api === CODEX_API;
 }
 
@@ -23,13 +23,14 @@ export function resolveFastMode(enabled: boolean, args: string): boolean | undef
 }
 
 function updateStatus(ctx: ExtensionContext, enabled: boolean, model = ctx.model): void {
-	const theme = ctx.ui.theme;
+	if (!ctx.hasUI) return;
 
 	if (!supportsFast(model)) {
-		ctx.ui.setStatus(STATUS_KEY, theme.fg("dim", "⚡ fast n/a"), { placement: "inline" });
+		ctx.ui.setStatus(STATUS_KEY, undefined);
 		return;
 	}
 
+	const theme = ctx.ui.theme;
 	const text = enabled ? "⚡ fast on" : "⚡ fast off";
 	ctx.ui.setStatus(STATUS_KEY, theme.fg(enabled ? "success" : "dim", text), { placement: "inline" });
 }
@@ -65,6 +66,10 @@ export default function (pi: ExtensionAPI): void {
 
 	pi.on("session_start", (_event, ctx) => {
 		updateStatus(ctx, enabled);
+	});
+
+	pi.on("session_shutdown", (_event, ctx) => {
+		if (ctx.hasUI) ctx.ui.setStatus(STATUS_KEY, undefined);
 	});
 
 	pi.on("model_select", (event, ctx) => {
