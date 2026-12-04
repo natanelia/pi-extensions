@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { Type } from "@earendil-works/pi-ai";
 import { getAgentDir } from "@earendil-works/pi-coding-agent";
@@ -21,13 +21,19 @@ import {
 import {
 	hasCrossedCompactionThreshold,
 	POST_COMPACTION_TOKEN_SENTINEL,
+	resolveSmartThresholds,
+	type ResolvedSmartThresholds,
 } from "./threshold.ts";
 
 const DEFAULT_THRESHOLD_TOKENS = 200_000;
 const DEFAULT_MODE: CompactMode = "handoff";
+const DEFAULT_AUTO_CLEAN_SLATE = false;
+const DEFAULT_RESPECT_COST_TIERS = true;
+const DEFAULT_MIN_TURNS_BETWEEN_AUTO_COMPACTIONS = 6;
+const DEFAULT_MAX_CONSECUTIVE_AUTO_COMPACTIONS = 2;
 const CONFIG_FILE = "compact-at.json";
 const CONTINUATION_MESSAGE =
-	"Continue the task from the handoff summary above. If you need exact details, wording, or tool outputs from the previous agent segment, call read_previous_session. If the task is already complete, do not repeat completed actions.";
+	"Continue the task from the compacted context above. If you need exact details, wording, or tool outputs from an archived segment, call read_previous_session. If the task is already complete, do not repeat completed actions.";
 const HANDOFF_BRIEF_INSTRUCTIONS = [
 	"Write a crisp, high-signal handoff brief for a clean-slate continuation inside the same Pi session.",
 	"Older verbatim turns and images are archived and readable via the read_previous_session tool, so omit fluff and capture:",
@@ -42,11 +48,21 @@ export type CompactMode = "handoff" | "compact";
 
 interface CompactConfig {
 	thresholdTokens: number;
+	idleThresholdTokens?: number;
+	modelThresholds?: Record<string, number>;
+	respectCostTiers: boolean;
 	mode: CompactMode;
+	autoCleanSlate: boolean;
+	minTurnsBetweenAutoCompactions: number;
+	maxConsecutiveAutoCompactions: number;
 }
 
 function isPositiveSafeInt(value: unknown): value is number {
 	return typeof value === "number" && Number.isSafeInteger(value) && value > 0;
+}
+
+function isNonNegativeSafeInt(value: unknown): value is number {
+	return typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
 }
 
 function parseMode(value: unknown): CompactMode | undefined {
@@ -54,11 +70,32 @@ function parseMode(value: unknown): CompactMode | undefined {
 	return undefined;
 }
 
-function loadConfig(configPath: string): CompactConfig {
-	const defaults: CompactConfig = {
+function parseModelThresholds(value: unknown): Record<string, number> | undefined {
+	if (typeof value !== "object" || value === null || Array.isArray(value)) {
+		return undefined;
+	}
+	const result: Record<string, number> = {};
+	for (const [key, rawThreshold] of Object.entries(value as Record<string, unknown>)) {
+		if (key.trim() && isPositiveSafeInt(rawThreshold)) {
+			result[key] = rawThreshold;
+		}
+	}
+	return Object.keys(result).length > 0 ? result : undefined;
+}
+
+function getDefaultConfig(): CompactConfig {
+	return {
 		thresholdTokens: DEFAULT_THRESHOLD_TOKENS,
+		respectCostTiers: DEFAULT_RESPECT_COST_TIERS,
 		mode: DEFAULT_MODE,
+		autoCleanSlate: DEFAULT_AUTO_CLEAN_SLATE,
+		minTurnsBetweenAutoCompactions: DEFAULT_MIN_TURNS_BETWEEN_AUTO_COMPACTIONS,
+		maxConsecutiveAutoCompactions: DEFAULT_MAX_CONSECUTIVE_AUTO_COMPACTIONS,
 	};
+}
+
+function loadConfig(configPath: string): CompactConfig {
+	const defaults = getDefaultConfig();
 	if (!existsSync(configPath)) {
 		return defaults;
 	}
@@ -76,8 +113,33 @@ function loadConfig(configPath: string): CompactConfig {
 		if (!isPositiveSafeInt(record.thresholdTokens)) {
 			console.error(`Invalid compaction threshold in ${configPath}`);
 		}
+		const idleThresholdTokens = isPositiveSafeInt(record.idleThresholdTokens)
+			? record.idleThresholdTokens
+			: undefined;
 		const mode = parseMode(record.mode) ?? DEFAULT_MODE;
-		return { thresholdTokens, mode };
+		const modelThresholds = parseModelThresholds(record.modelThresholds);
+		const respectCostTiers = typeof record.respectCostTiers === "boolean"
+			? record.respectCostTiers
+			: DEFAULT_RESPECT_COST_TIERS;
+		const autoCleanSlate = typeof record.autoCleanSlate === "boolean"
+			? record.autoCleanSlate
+			: DEFAULT_AUTO_CLEAN_SLATE;
+		const minTurnsBetweenAutoCompactions = isNonNegativeSafeInt(record.minTurnsBetweenAutoCompactions)
+			? record.minTurnsBetweenAutoCompactions
+			: DEFAULT_MIN_TURNS_BETWEEN_AUTO_COMPACTIONS;
+		const maxConsecutiveAutoCompactions = isPositiveSafeInt(record.maxConsecutiveAutoCompactions)
+			? record.maxConsecutiveAutoCompactions
+			: DEFAULT_MAX_CONSECUTIVE_AUTO_COMPACTIONS;
+		return {
+			thresholdTokens,
+			...(idleThresholdTokens !== undefined ? { idleThresholdTokens } : {}),
+			...(modelThresholds ? { modelThresholds } : {}),
+			respectCostTiers,
+			mode,
+			autoCleanSlate,
+			minTurnsBetweenAutoCompactions,
+			maxConsecutiveAutoCompactions,
+		};
 	} catch (error) {
 		const message = error instanceof Error ? error.message : String(error);
 		console.error(`Failed to load compaction config from ${configPath}: ${message}`);
@@ -87,7 +149,21 @@ function loadConfig(configPath: string): CompactConfig {
 
 function saveConfig(configPath: string, config: CompactConfig): CompactConfig {
 	mkdirSync(getAgentDir(), { recursive: true });
-	writeFileSync(configPath, `${JSON.stringify(config, null, 2)}\n`, "utf-8");
+	const serialized: Record<string, unknown> = {
+		thresholdTokens: config.thresholdTokens,
+		...(config.idleThresholdTokens !== undefined ? { idleThresholdTokens: config.idleThresholdTokens } : {}),
+		...(config.modelThresholds ? { modelThresholds: config.modelThresholds } : {}),
+		respectCostTiers: config.respectCostTiers,
+		mode: config.mode,
+		autoCleanSlate: config.autoCleanSlate,
+	};
+	if (config.minTurnsBetweenAutoCompactions !== DEFAULT_MIN_TURNS_BETWEEN_AUTO_COMPACTIONS) {
+		serialized.minTurnsBetweenAutoCompactions = config.minTurnsBetweenAutoCompactions;
+	}
+	if (config.maxConsecutiveAutoCompactions !== DEFAULT_MAX_CONSECUTIVE_AUTO_COMPACTIONS) {
+		serialized.maxConsecutiveAutoCompactions = config.maxConsecutiveAutoCompactions;
+	}
+	writeFileSync(configPath, `${JSON.stringify(serialized, null, 2)}\n`, "utf-8");
 	return config;
 }
 
@@ -130,11 +206,34 @@ const READ_PREVIOUS_SESSION_PARAMS = Type.Object({
 export default function (pi: ExtensionAPI) {
 	const configPath = join(getAgentDir(), CONFIG_FILE);
 	let config = loadConfig(configPath);
+	let configMtimeMs = existsSync(configPath) ? statSync(configPath).mtimeMs : -1;
 	let previousTokens: number | null | undefined;
 	let compactionRequested = false;
 	let forceHandoffOnce = false;
-	let pendingHandoff: HandoffEpochMeta | undefined;
+	let pendingHandoff: (HandoffEpochMeta & { cleanSlate: boolean }) | undefined;
+	let turnsSinceCompaction = Number.MAX_SAFE_INTEGER;
+	let consecutiveAutoCompactions = 0;
+	let pausedNotified = false;
 	const terminatingToolCalls = new Set<string>();
+
+	const refreshConfig = () => {
+		if (!existsSync(configPath)) {
+			if (configMtimeMs !== -1) {
+				configMtimeMs = -1;
+				config = getDefaultConfig();
+			}
+			return;
+		}
+		try {
+			const nextMtime = statSync(configPath).mtimeMs;
+			if (nextMtime !== configMtimeMs) {
+				configMtimeMs = nextMtime;
+				config = loadConfig(configPath);
+			}
+		} catch {
+			// Ignore transient stat errors and keep last known config.
+		}
+	};
 
 	const notify = (ctx: ExtensionContext, message: string, level: "info" | "warning" | "error") => {
 		if (ctx.hasUI) {
@@ -150,9 +249,18 @@ export default function (pi: ExtensionAPI) {
 			ctx.sessionManager.getHeader()?.parentSession,
 		);
 
+	const getThresholds = (ctx: ExtensionContext): ResolvedSmartThresholds =>
+		resolveSmartThresholds({
+			defaultThresholdTokens: config.thresholdTokens,
+			idleThresholdTokens: config.idleThresholdTokens,
+			modelThresholds: config.modelThresholds,
+			respectCostTiers: config.respectCostTiers,
+			model: ctx.model,
+		});
+
 	const runCompaction = (
 		ctx: ExtensionContext,
-		options: { continueTask: boolean; customInstructions?: string; forceHandoff?: boolean },
+		options: { continueTask: boolean; customInstructions?: string; forceHandoff?: boolean; isAutoTrigger?: boolean },
 	) => {
 		if (compactionRequested) {
 			return;
@@ -161,16 +269,21 @@ export default function (pi: ExtensionAPI) {
 		if (options.forceHandoff) {
 			forceHandoffOnce = true;
 		}
-		const useHandoff = options.forceHandoff || config.mode === "handoff";
-		const customInstructions = options.customInstructions ?? (useHandoff ? HANDOFF_BRIEF_INSTRUCTIONS : undefined);
+		const cleanSlate = options.forceHandoff === true || (config.mode === "handoff" && config.autoCleanSlate);
+		const customInstructions = options.customInstructions ?? (cleanSlate ? HANDOFF_BRIEF_INSTRUCTIONS : undefined);
 
-		// Manual compaction stops the run. Request it only after all tool results
-		// are saved, and resume unfinished work after compaction has completed.
 		ctx.compact({
 			...(customInstructions ? { customInstructions } : {}),
 			onComplete: (result) => {
 				compactionRequested = false;
 				forceHandoffOnce = false;
+				turnsSinceCompaction = 0;
+				if (options.isAutoTrigger) {
+					consecutiveAutoCompactions++;
+				} else {
+					consecutiveAutoCompactions = 0;
+					pausedNotified = false;
+				}
 				previousTokens = result.estimatedTokensAfter ?? POST_COMPACTION_TOKEN_SENTINEL;
 				if (options.continueTask) {
 					pi.sendMessage({
@@ -191,7 +304,8 @@ export default function (pi: ExtensionAPI) {
 		});
 	};
 
-	const checkCompaction = (ctx: ExtensionContext, continueTask: boolean) => {
+	const checkCompaction = (ctx: ExtensionContext, continueTask: boolean, isIdleBoundary: boolean) => {
+		refreshConfig();
 		if (compactionRequested) {
 			return;
 		}
@@ -202,34 +316,77 @@ export default function (pi: ExtensionAPI) {
 			return;
 		}
 
-		const crossedThreshold = hasCrossedCompactionThreshold(
+		const thresholds = getThresholds(ctx);
+		const targetThreshold = isIdleBoundary ? thresholds.idleTokens : thresholds.activeTokens;
+		const crossedActive = hasCrossedCompactionThreshold(
 			currentTokens,
-			config.thresholdTokens,
+			thresholds.activeTokens,
 			previousTokens,
 		);
+		// At a natural idle boundary (stopReason === "stop"), compact if context is above
+		// idleTokens even if it climbed past idleTokens during mid-task toolUse turns.
+		const crossedIdle =
+			isIdleBoundary &&
+			currentTokens > thresholds.idleTokens &&
+			previousTokens !== POST_COMPACTION_TOKEN_SENTINEL;
+		const shouldTrigger = isIdleBoundary
+			? (thresholds.idleTokens < thresholds.activeTokens ? crossedIdle : crossedActive)
+			: hasCrossedCompactionThreshold(currentTokens, targetThreshold, previousTokens);
+
 		previousTokens = currentTokens;
-		if (!crossedThreshold) {
+		if (!shouldTrigger) {
 			return;
 		}
 
-		runCompaction(ctx, { continueTask });
+		// Anti-thrash guard: never re-compact within a few turns of a prior compaction,
+		// and pause auto-compaction after consecutive autonomous compactions without a
+		// new user prompt (Pi-Bolt's native threshold/overflow compaction still guards the window).
+		if (turnsSinceCompaction < config.minTurnsBetweenAutoCompactions) {
+			return;
+		}
+		if (!isIdleBoundary && consecutiveAutoCompactions >= config.maxConsecutiveAutoCompactions) {
+			if (!pausedNotified) {
+				pausedNotified = true;
+				notify(
+					ctx,
+					`Paused compact-at mid-task compaction after ${consecutiveAutoCompactions} consecutive compactions without a new user prompt to prevent a read/compact loop. Run /handoff manually or send a user message to resume.`,
+					"warning",
+				);
+			}
+			return;
+		}
+
+		runCompaction(ctx, { continueTask, isAutoTrigger: !isIdleBoundary });
 	};
 
 	pi.on("session_start", () => {
+		refreshConfig();
 		previousTokens = undefined;
 		compactionRequested = false;
 		forceHandoffOnce = false;
 		pendingHandoff = undefined;
+		turnsSinceCompaction = Number.MAX_SAFE_INTEGER;
+		consecutiveAutoCompactions = 0;
+		pausedNotified = false;
 		terminatingToolCalls.clear();
 	});
 
+	pi.on("before_agent_start", (event) => {
+		if (event.prompt !== CONTINUATION_MESSAGE) {
+			consecutiveAutoCompactions = 0;
+			pausedNotified = false;
+		}
+	});
+
 	pi.on("session_before_compact", (event, ctx) => {
-		const useHandoff = forceHandoffOnce || config.mode === "handoff";
-		if (!useHandoff || event.willRetry) {
+		refreshConfig();
+		const archiveEnabled = forceHandoffOnce || config.mode === "handoff";
+		if (!archiveEnabled || event.willRetry) {
 			pendingHandoff = undefined;
 			return undefined;
 		}
 
+		const cleanSlate = forceHandoffOnce || config.autoCleanSlate;
 		const activeEntries = getActiveEpochEntries(event.branchEntries);
 		const activeMessages = getActiveEpochMessages(event.branchEntries);
 		if (activeMessages.length === 0) {
@@ -265,37 +422,49 @@ export default function (pi: ExtensionAPI) {
 			turns,
 		);
 
-		pi.appendEntry(HANDOFF_EPOCH_ENTRY_TYPE, meta);
-		const boundaryEntryId = ctx.sessionManager.getLeafId();
-		if (!boundaryEntryId) {
-			pendingHandoff = undefined;
-			return undefined;
+		// Only drop 100% of recent turns on explicit /handoff (or opt-in autoCleanSlate).
+		// On automatic mid-task compactions, preserve Pi's keepRecentTokens cut point so
+		// active file reads and edits stay in context instead of causing a re-read loop.
+		if (cleanSlate) {
+			pi.appendEntry(HANDOFF_EPOCH_ENTRY_TYPE, meta);
+			const boundaryEntryId = ctx.sessionManager.getLeafId();
+			if (!boundaryEntryId) {
+				pendingHandoff = undefined;
+				return undefined;
+			}
+			event.preparation.messagesToSummarize.splice(0, event.preparation.messagesToSummarize.length, ...activeMessages);
+			event.preparation.turnPrefixMessages.splice(0, event.preparation.turnPrefixMessages.length);
+			event.preparation.isSplitTurn = false;
+			event.preparation.firstKeptEntryId = boundaryEntryId;
 		}
-
-		// Mutate preparation in place so native AgentSession summarization and any later
-		// provider hooks (such as cursor-sdk compaction prep) run in normal order while
-		// dropping all prior turns/images behind the clean-slate boundary entry.
-		event.preparation.messagesToSummarize.splice(0, event.preparation.messagesToSummarize.length, ...activeMessages);
-		event.preparation.turnPrefixMessages.splice(0, event.preparation.turnPrefixMessages.length);
-		event.preparation.isSplitTurn = false;
-		event.preparation.firstKeptEntryId = boundaryEntryId;
-		pendingHandoff = meta;
+		pendingHandoff = { ...meta, cleanSlate };
 		return undefined;
 	});
 
 	pi.on("session_compact", (_event, ctx) => {
+		turnsSinceCompaction = 0;
+		const tokensAfter = ctx.getContextUsage()?.tokens;
+		previousTokens = typeof tokensAfter === "number" ? tokensAfter : POST_COMPACTION_TOKEN_SENTINEL;
 		if (!pendingHandoff) {
 			return;
 		}
 		const committed = pendingHandoff;
 		pendingHandoff = undefined;
-		const tokensAfter = ctx.getContextUsage()?.tokens;
+		if (!committed.cleanSlate) {
+			const { cleanSlate: _cleanSlate, ...epochMeta } = committed;
+			pi.appendEntry(HANDOFF_EPOCH_ENTRY_TYPE, epochMeta);
+		}
 		const afterText = typeof tokensAfter === "number" ? ` -> ~${tokensAfter.toLocaleString()} tok` : "";
-		const notice = [
-			`Automated in-session handoff complete (Epoch #${committed.epoch} -> Epoch #${committed.epoch + 1}).`,
-			`Archived ${committed.turnCount} prior messages (~${committed.tokensBefore.toLocaleString()} tok${afterText}) to ${committed.archivePath}.`,
-			`You are continuing in the same Pi session with a clean context window. Call read_previous_session (action: "list" | "search" | "read") if you need exact wording, tool outputs, or earlier decisions from the previous agent session.`,
-		].join("\n");
+		const notice = committed.cleanSlate
+			? [
+				`Automated in-session handoff complete (Epoch #${committed.epoch} -> Epoch #${committed.epoch + 1}).`,
+				`Archived ${committed.turnCount} prior messages (~${committed.tokensBefore.toLocaleString()} tok${afterText}) to ${committed.archivePath}.`,
+				`You are continuing in the same Pi session with a clean context window. Call read_previous_session (action: "list" | "search" | "read") if you need exact wording, tool outputs, or earlier decisions from the previous agent session.`,
+			].join("\n")
+			: [
+				`Context compacted with Epoch #${committed.epoch} archived (${committed.turnCount} messages, ~${committed.tokensBefore.toLocaleString()} tok${afterText}) to ${committed.archivePath}.`,
+				`Recent working turns remain in context. Call read_previous_session (action: "list" | "search" | "read") if you need exact details from earlier archived turns.`,
+			].join("\n");
 
 		pi.sendMessage({
 			customType: HANDOFF_CONTEXT_MESSAGE_TYPE,
@@ -306,7 +475,7 @@ export default function (pi: ExtensionAPI) {
 
 		notify(
 			ctx,
-			`Handoff complete: archived Epoch #${committed.epoch} (~${committed.tokensBefore.toLocaleString()} tok${afterText}). Use /handoff-history to read back.`,
+			`${committed.cleanSlate ? "Handoff" : "Compaction"} complete: archived Epoch #${committed.epoch} (~${committed.tokensBefore.toLocaleString()} tok${afterText}). Use /handoff-history to read back.`,
 			"info",
 		);
 	});
@@ -327,7 +496,11 @@ export default function (pi: ExtensionAPI) {
 		) {
 			return;
 		}
-		checkCompaction(ctx, continueTask);
+		if (turnsSinceCompaction < Number.MAX_SAFE_INTEGER) {
+			turnsSinceCompaction++;
+		}
+		const isIdleBoundary = event.message.stopReason === "stop" && !continueTask;
+		checkCompaction(ctx, continueTask, isIdleBoundary);
 	});
 
 	pi.registerTool({
@@ -367,7 +540,7 @@ export default function (pi: ExtensionAPI) {
 	});
 
 	pi.registerCommand("handoff", {
-		description: "Run an immediate in-session handoff (clean context + archived readback) in this Pi session",
+		description: "Run an immediate clean-slate in-session handoff (archive + readback) in this Pi session",
 		handler: async (args, ctx) => {
 			const focus = args.trim();
 			const customInstructions = focus
@@ -398,13 +571,17 @@ export default function (pi: ExtensionAPI) {
 	});
 
 	pi.registerCommand("compact-at", {
-		description: "Set or show the automatic handoff/compaction threshold and mode",
+		description: "Set or show the automatic handoff/compaction thresholds and mode",
 		handler: async (args, ctx) => {
+			refreshConfig();
 			const input = args.trim();
 			if (input.length === 0) {
+				const t = getThresholds(ctx);
+				const cliffNote = t.priceCliffCap !== undefined && t.priceCliffCap <= t.activeTokens ? `, priceCliffCap: ${t.priceCliffCap.toLocaleString()}` : "";
+				const idleNote = t.idleTokens !== t.activeTokens ? `, idle: ${t.idleTokens.toLocaleString()}` : "";
 				notify(
 					ctx,
-					`Automatic threshold: ${config.thresholdTokens.toLocaleString()} tokens (mode: ${config.mode})`,
+					`Compact-at active: ${t.activeTokens.toLocaleString()} tok${idleNote}${cliffNote} (mode: ${config.mode}, autoCleanSlate: ${config.autoCleanSlate})`,
 					"info",
 				);
 				return;
@@ -415,7 +592,36 @@ export default function (pi: ExtensionAPI) {
 				const nextMode = modeMatch[1].toLowerCase() as CompactMode;
 				try {
 					config = saveConfig(configPath, { ...config, mode: nextMode });
-					notify(ctx, `Automatic mode set to ${nextMode} (threshold: ${config.thresholdTokens.toLocaleString()} tokens)`, "info");
+					configMtimeMs = statSync(configPath).mtimeMs;
+					notify(ctx, `Automatic mode set to ${nextMode} (active: ${getThresholds(ctx).activeTokens.toLocaleString()} tok)`, "info");
+				} catch (error) {
+					const message = error instanceof Error ? error.message : String(error);
+					notify(ctx, `Failed to save compaction config: ${message}`, "error");
+				}
+				return;
+			}
+
+			const idleMatch = /^idle\s+(\d+|off)$/i.exec(input);
+			if (idleMatch) {
+				const nextIdle = idleMatch[1].toLowerCase() === "off" ? undefined : Number(idleMatch[1]);
+				try {
+					config = saveConfig(configPath, { ...config, idleThresholdTokens: nextIdle });
+					configMtimeMs = statSync(configPath).mtimeMs;
+					notify(ctx, `Idle-boundary threshold set to ${nextIdle ? nextIdle.toLocaleString() + " tokens" : "off"}`, "info");
+				} catch (error) {
+					const message = error instanceof Error ? error.message : String(error);
+					notify(ctx, `Failed to save compaction config: ${message}`, "error");
+				}
+				return;
+			}
+
+			const cleanSlateMatch = /^clean-slate\s+(on|off|true|false)$/i.exec(input);
+			if (cleanSlateMatch) {
+				const nextCleanSlate = cleanSlateMatch[1].toLowerCase() === "on" || cleanSlateMatch[1].toLowerCase() === "true";
+				try {
+					config = saveConfig(configPath, { ...config, autoCleanSlate: nextCleanSlate });
+					configMtimeMs = statSync(configPath).mtimeMs;
+					notify(ctx, `Auto clean-slate set to ${nextCleanSlate} (manual /handoff always uses clean-slate)`, "info");
 				} catch (error) {
 					const message = error instanceof Error ? error.message : String(error);
 					notify(ctx, `Failed to save compaction config: ${message}`, "error");
@@ -424,7 +630,7 @@ export default function (pi: ExtensionAPI) {
 			}
 
 			if (!/^\d+$/.test(input)) {
-				notify(ctx, "Usage: /compact-at <positive integer tokens> | /compact-at mode <handoff|compact>", "warning");
+				notify(ctx, "Usage: /compact-at <tokens> | idle <tokens|off> | mode <handoff|compact> | clean-slate <on|off>", "warning");
 				return;
 			}
 
@@ -436,7 +642,10 @@ export default function (pi: ExtensionAPI) {
 
 			try {
 				config = saveConfig(configPath, { ...config, thresholdTokens: nextThreshold });
+				configMtimeMs = statSync(configPath).mtimeMs;
 				previousTokens = undefined;
+				consecutiveAutoCompactions = 0;
+				pausedNotified = false;
 				notify(
 					ctx,
 					`Automatic ${config.mode} threshold set to ${nextThreshold.toLocaleString()} tokens`,
@@ -450,7 +659,13 @@ export default function (pi: ExtensionAPI) {
 	});
 }
 
-export { hasCrossedCompactionThreshold, POST_COMPACTION_TOKEN_SENTINEL } from "./threshold.ts";
+export {
+	hasCrossedCompactionThreshold,
+	POST_COMPACTION_TOKEN_SENTINEL,
+	resolveModelThresholdTokens,
+	resolvePriceCliffCap,
+	resolveSmartThresholds,
+} from "./threshold.ts";
 export {
 	extractEpochTurns,
 	formatEpochList,

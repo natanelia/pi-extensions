@@ -12,7 +12,7 @@ import { fileURLToPath } from "node:url";
 
 const extension = fileURLToPath(new URL("../src/index.ts", import.meta.url));
 
-async function session(t: import("node:test").TestContext, options: { tool?: boolean; failSummary?: boolean; length?: boolean; terminate?: boolean; tokens?: number; readbackAfterHandoff?: boolean } = {}) {
+async function session(t: import("node:test").TestContext, options: { tool?: boolean; failSummary?: boolean; length?: boolean; terminate?: boolean; tokens?: number; keepHighTokensOnAnswer?: boolean; modelCost?: Record<string, unknown>; readbackAfterHandoff?: boolean; compactAtConfig?: Record<string, unknown> } = {}) {
 	const dir = await mkdtemp(join(tmpdir(), "pi-compact-at-"));
 	const requests: string[] = [];
 	const requestBodies: Array<Record<string, unknown>> = [];
@@ -42,7 +42,7 @@ async function session(t: import("node:test").TestContext, options: { tool?: boo
 			: callReadback
 				? { role: "assistant", tool_calls: [{ index: 0, id: "readback-fixture", type: "function", function: { name: "read_previous_session", arguments: JSON.stringify({ action: "search", query: "Keep this task detail." }) } }] }
 				: { role: "assistant", content: summary ? "The earlier work is complete. Continue the current task." : "Task complete." };
-		const tokens = summary || warmup || ((options.tool || options.length) && normalRequests > 1) ? 1000 : (options.tokens ?? 210000);
+		const tokens = summary || warmup || (((options.tool && !options.keepHighTokensOnAnswer) || options.length) && normalRequests > 1) ? 1000 : (options.tokens ?? 210000);
 		res.writeHead(200, { "content-type": "text/event-stream" });
 		const chunk = (choices: object[], usage?: object) => res.write(`data: ${JSON.stringify({ id: "fixture", object: "chat.completion.chunk", model: "fixture", choices, usage })}\n\n`);
 		chunk([{ index: 0, delta, finish_reason: null }]);
@@ -56,9 +56,12 @@ async function session(t: import("node:test").TestContext, options: { tool?: boo
 	assert.ok(address && typeof address !== "string");
 	await writeFile(join(dir, "models.json"), JSON.stringify({ providers: { fixture: {
 		baseUrl: `http://127.0.0.1:${address.port}/v1`, api: "openai-completions", apiKey: "fixture",
-		models: [{ id: "fixture", contextWindow: 1000000, maxTokens: 4096 }],
+		models: [{ id: "fixture", contextWindow: 1000000, maxTokens: 4096, ...(options.modelCost ? { cost: options.modelCost } : {}) }],
 	} } }));
 	await writeFile(join(dir, "settings.json"), JSON.stringify({ retry: { enabled: false }, cacheWarming: "off" }));
+	if (options.compactAtConfig) {
+		await writeFile(join(dir, "compact-at.json"), JSON.stringify(options.compactAtConfig));
+	}
 	await writeFile(join(dir, "tool.txt"), "The tool ran.");
 	await writeFile(join(dir, "reload.ts"), `export default function(pi) {
 		if (${options.terminate ?? false}) pi.on("tool_call", () => ({ block: true, reason: "Task complete", terminate: true }));
@@ -139,6 +142,27 @@ test("retries a failed compaction even when usage stays above the threshold", { 
 	assert.equal((await s.compactions()).length, 1);
 });
 
+test("enforces turn cooldown after auto-compaction to prevent rapid read/compact loops", { timeout: 20000 }, async (t) => {
+	const s = await session(t, {
+		tokens: 210000,
+		compactAtConfig: {
+			thresholdTokens: 200000,
+			mode: "handoff",
+			autoCleanSlate: false,
+			minTurnsBetweenAutoCompactions: 6,
+		},
+	});
+	// First prompt crosses 200k and compacts once
+	await s.prompt();
+	await s.waitFor(() => s.events.some((event) => event.type === "compaction_end"), "First compaction did not finish");
+	assert.equal((await s.compactions()).length, 1);
+	// Immediate follow-up prompt stays within the 6-turn cooldown and must not trigger another compaction
+	await s.command("prompt", { message: "Short follow-up right after compaction" });
+	await s.waitFor(() => s.events.filter((event) => event.type === "agent_settled").length >= 2, "Follow-up did not settle");
+	await setTimeout(150);
+	assert.equal((await s.compactions()).length, 1);
+});
+
 test("keeps auto-compaction active after a runtime reload", { timeout: 20000 }, async (t) => {
 	const s = await session(t);
 	await s.command("prompt", { message: "/fixture-reload" });
@@ -177,29 +201,44 @@ test("does not compact below the default 200000-token threshold when compact-at.
 	assert.equal((await s.compactions()).length, 0);
 });
 
-test("automated in-session handoff drops prior turns cleanly in the same session and archives readable history", { timeout: 20000 }, async (t) => {
+test("automatic compaction archives epoch for readback while keeping recent turns intact (no clean-slate wipe mid-task)", { timeout: 20000 }, async (t) => {
 	const s = await session(t, { tool: true });
 	await s.prompt();
 	await s.waitFor(() => s.events.filter((event) => event.type === "agent_settled").length >= 2, "Resumed task did not settle");
 	const compactions = await s.compactions();
 	assert.equal(compactions.length, 1);
 	const comp = compactions[0] as { firstKeptEntryId: string };
-	// Verify firstKeptEntryId points to the zero-token auto-handoff-epoch custom boundary entry
 	const allLines = (await readFile(join(s.dir, "session.jsonl"), "utf8")).split("\n").filter(Boolean).map((l) => JSON.parse(l));
-	const boundary = allLines.find((e: { id?: string }) => e.id === comp.firstKeptEntryId);
-	assert.equal(boundary?.type, "custom");
-	assert.equal(boundary?.customType, "auto-handoff-epoch");
+	const boundary = allLines.find((e: { type?: string; customType?: string }) => e.type === "custom" && e.customType === "auto-handoff-epoch");
+	assert.ok(boundary, "auto-handoff-epoch archive entry should be recorded");
+	assert.notEqual(comp.firstKeptEntryId, boundary.id, "Auto-compaction should preserve Pi keepRecentTokens cut point instead of dropping 100% of recent turns");
 	const archivePath = boundary?.data?.archivePath as string;
 	assert.ok(archivePath && archivePath.endsWith("epoch-001.json"));
 	const archived = JSON.parse(await readFile(archivePath, "utf8")) as { meta: { epoch: number; turnCount: number }; turns: Array<{ text: string }> };
 	assert.equal(archived.meta.epoch, 1);
 	assert.ok(archived.turns.some((turn) => turn.text.includes("Keep this task detail.")));
-	// Verify the post-handoff continuation context dropped old verbatim messages (clean slate)
 	const lastAnswerMessages = s.requestBodies.at(-1)?.messages as Array<{ role: string; content: unknown }> | undefined;
 	assert.ok(lastAnswerMessages && lastAnswerMessages.length > 0);
 	const serializedNext = JSON.stringify(lastAnswerMessages);
-	assert.ok(serializedNext.includes("read_previous_session"), "Fresh epoch should receive readback pointer");
-	assert.ok(!serializedNext.includes("Keep this task detail. Keep this task detail."), "Old verbatim epoch turns should be dropped");
+	assert.ok(serializedNext.includes("read_previous_session"), "Post-compaction context should receive readback pointer");
+	assert.ok(serializedNext.includes("The tool ran."), "Recent tool result should remain in context on automatic compaction");
+});
+
+test("respects per-model modelThresholds override to avoid premature compaction on large-context models", { timeout: 20000 }, async (t) => {
+	const s = await session(t, {
+		tokens: 210000,
+		compactAtConfig: {
+			thresholdTokens: 160000,
+			modelThresholds: { "fixture/": 500000 },
+			mode: "handoff",
+			autoCleanSlate: false,
+		},
+	});
+	await s.prompt();
+	await s.waitFor(() => s.events.some((event) => event.type === "agent_settled"), "Prompt did not settle");
+	await setTimeout(150);
+	assert.deepEqual(s.requests, ["answer"]);
+	assert.equal((await s.compactions()).length, 0);
 });
 
 test("fresh post-handoff agent reads back the previous agent epoch via read_previous_session tool and /handoff works on demand", { timeout: 25000 }, async (t) => {
@@ -225,4 +264,51 @@ test("fresh post-handoff agent reads back the previous agent epoch via read_prev
 	assert.equal(boundaries.length, 2);
 	assert.equal(boundaries[1].data.epoch, 2);
 	assert.ok(boundaries[1].data.archivePath.endsWith("epoch-002.json"));
+	// Manual /handoff still performs a full clean-slate reset pointing firstKeptEntryId at the boundary
+	assert.equal((compactions[1] as { firstKeptEntryId: string }).firstKeptEntryId, boundaries[1].id);
+});
+
+test("skips mid-task compaction between idle and active thresholds, then compacts cleanly on stop", { timeout: 20000 }, async (t) => {
+	const s = await session(t, {
+		tool: true,
+		tokens: 350_000,
+		keepHighTokensOnAnswer: true,
+		compactAtConfig: {
+			thresholdTokens: 550_000,
+			idleThresholdTokens: 300_000,
+			respectCostTiers: true,
+			mode: "handoff",
+			autoCleanSlate: false,
+		},
+	});
+	await s.prompt();
+	await s.waitFor(() => s.events.some((event) => event.type === "compaction_end"), "Idle-boundary compaction did not run after task finished");
+	await setTimeout(150);
+	// Tool turn ran at 350k (< 550k active), answer completed without mid-task interruption, then idle boundary compacted once.
+	assert.deepEqual(s.requests, ["tool", "answer", "summary"]);
+	assert.equal((await s.compactions()).length, 1);
+});
+
+test("automatically caps compaction below a model cost.tiers price cliff", { timeout: 20000 }, async (t) => {
+	const s = await session(t, {
+		tokens: 95_000,
+		modelCost: {
+			input: 0.1,
+			output: 0.5,
+			cacheRead: 0.01,
+			cacheWrite: 0.125,
+			tiers: [{ inputTokensAbove: 100_000, input: 0.5, output: 2.5, cacheRead: 0.05, cacheWrite: 0.625 }],
+		},
+		compactAtConfig: {
+			thresholdTokens: 550_000,
+			idleThresholdTokens: 300_000,
+			respectCostTiers: true,
+			mode: "handoff",
+			autoCleanSlate: false,
+		},
+	});
+	await s.prompt();
+	await s.waitFor(() => s.events.some((event) => event.type === "compaction_end"), "Price-cliff compaction did not trigger at 95k");
+	assert.deepEqual(s.requests, ["answer", "summary"]);
+	assert.equal((await s.compactions()).length, 1);
 });
