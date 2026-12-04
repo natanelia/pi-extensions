@@ -312,3 +312,27 @@ test("automatically caps compaction below a model cost.tiers price cliff", { tim
 	assert.deepEqual(s.requests, ["answer", "summary"]);
 	assert.equal((await s.compactions()).length, 1);
 });
+
+test("delivers archive reminder inside compactionSummary on Turn 1 without emitting mid-run custom_message after toolResult", { timeout: 20000 }, async (t) => {
+	const s = await session(t, {
+		tool: true,
+		tokens: 210_000,
+		compactAtConfig: {
+			thresholdTokens: 200_000,
+			mode: "handoff",
+			autoCleanSlate: false,
+		},
+	});
+	await s.prompt();
+	await s.waitFor(() => s.events.filter((event) => event.type === "agent_settled").length >= 2, "Post-compaction turn did not settle");
+	const allLines = (await readFile(join(s.dir, "session.jsonl"), "utf8"))
+		.split("\n")
+		.filter(Boolean)
+		.map((l) => JSON.parse(l) as { type?: string; customType?: string });
+	const customHandoffMsgs = allLines.filter((e) => e.type === "custom_message" && e.customType === "auto-handoff-context");
+	assert.equal(customHandoffMsgs.length, 0, "auto-compaction must not emit a custom_message that can flush after a toolResult");
+	const postCompactionBody = JSON.stringify(s.requestBodies[2] ?? {});
+	assert.ok(postCompactionBody.includes("[Archived Epoch #1"), "Turn 1 after compaction should include archived epoch header");
+	assert.ok(postCompactionBody.includes("read_previous_session"), "Turn 1 after compaction should mention read_previous_session");
+	assert.ok(postCompactionBody.includes("Do not bulk re-read files already listed above"), "Turn 1 after compaction should include anti-re-read guidance");
+});

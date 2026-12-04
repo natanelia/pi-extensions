@@ -12,7 +12,7 @@ Smart, pricing- and phase-aware compaction with archived previous-session readba
 
 ## In-session handoff & readback
 
-- **Automatic compaction**: archives the active epoch to `~/.pi/agent/handoff-archives/<sessionId>/epoch-NNN.json` (base64 images stripped) while keeping Pi's `keepRecentTokens` cut point intact (`autoCleanSlate: false`) and enforcing a 6-turn cooldown plus a 2-compaction consecutive mid-task cap.
+- **Automatic compaction**: archives the active epoch to `~/.pi/agent/handoff-archives/<sessionId>/epoch-NNN.json` (base64 images stripped), keeps Pi's `keepRecentTokens` cut point intact (`autoCleanSlate: false`), attaches a cache-stable archive and anti-re-read footer directly inside the `compactionSummary` via the `context` hook (never emitting a deferred `custom_message` after a `toolResult`), and enforces a 6-turn cooldown plus a 2-compaction consecutive mid-task cap.
 - **Manual `/handoff [focus]`**: archives the active epoch and resets to a 100% clean slate (`firstKeptEntryId` points to a zero-token boundary entry) in the same Pi session ID.
 - **Readback**: `read_previous_session` tool (`list`, `search`, `read`) and `/handoff-history`.
 

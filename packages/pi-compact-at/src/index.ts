@@ -34,6 +34,31 @@ const DEFAULT_MAX_CONSECUTIVE_AUTO_COMPACTIONS = 2;
 const CONFIG_FILE = "compact-at.json";
 const CONTINUATION_MESSAGE =
 	"Continue the task from the compacted context above. If you need exact details, wording, or tool outputs from an archived segment, call read_previous_session. If the task is already complete, do not repeat completed actions.";
+const ARCHIVE_REMINDER_MARKER = "read_previous_session";
+
+function formatCompactionSummaryArchiveFooter(meta: HandoffEpochMeta): string {
+	const readCount = Array.isArray(meta.readFiles) ? meta.readFiles.length : 0;
+	const modCount = Array.isArray(meta.modifiedFiles) ? meta.modifiedFiles.length : 0;
+	return [
+		`[Archived Epoch #${meta.epoch} -> ${meta.archivePath} (${readCount} files already inspected, ${modCount} modified)]`,
+		'- Earlier verbatim turns and outputs are archived; call read_previous_session (action: "search" | "read" | "list") if you need an exact snippet.',
+		"- Do not bulk re-read files already listed above; inspect only the specific missing line range or begin implementing now.",
+	].join("\n");
+}
+
+function findLatestArchivedEpochMeta(branchEntries: readonly unknown[]): HandoffEpochMeta | undefined {
+	for (let i = branchEntries.length - 1; i >= 0; i--) {
+		const entry = branchEntries[i] as { type?: string; customType?: string; data?: unknown } | undefined;
+		if (entry?.type === "custom" && entry.customType === HANDOFF_EPOCH_ENTRY_TYPE && entry.data && typeof entry.data === "object") {
+			const data = entry.data as Partial<HandoffEpochMeta>;
+			if (typeof data.epoch === "number" && typeof data.archivePath === "string") {
+				return data as HandoffEpochMeta;
+			}
+		}
+	}
+	return undefined;
+}
+
 const HANDOFF_BRIEF_INSTRUCTIONS = [
 	"Write a crisp, high-signal handoff brief for a clean-slate continuation inside the same Pi session.",
 	"Older verbatim turns and images are archived and readable via the read_previous_session tool, so omit fluff and capture:",
@@ -455,29 +480,64 @@ export default function (pi: ExtensionAPI) {
 			pi.appendEntry(HANDOFF_EPOCH_ENTRY_TYPE, epochMeta);
 		}
 		const afterText = typeof tokensAfter === "number" ? ` -> ~${tokensAfter.toLocaleString()} tok` : "";
-		const notice = committed.cleanSlate
-			? [
+		// Only emit a display custom_message when idle on an explicit clean-slate /handoff.
+		// Calling pi.sendMessage(..., { triggerTurn: false }) while streaming defers the message
+		// into _pendingCustomMessages until after the next toolResult, which creates a trailing
+		// user message mid-run and forces Cursor SDK live runs to abandon/restart.
+		// For mid-run and non-clean-slate compactions, the archive + anti-re-read reminder is
+		// attached directly to the compactionSummary message in the context hook instead.
+		if (committed.cleanSlate && ctx.isIdle()) {
+			const notice = [
 				`Automated in-session handoff complete (Epoch #${committed.epoch} -> Epoch #${committed.epoch + 1}).`,
 				`Archived ${committed.turnCount} prior messages (~${committed.tokensBefore.toLocaleString()} tok${afterText}) to ${committed.archivePath}.`,
 				`You are continuing in the same Pi session with a clean context window. Call read_previous_session (action: "list" | "search" | "read") if you need exact wording, tool outputs, or earlier decisions from the previous agent session.`,
-			].join("\n")
-			: [
-				`Context compacted with Epoch #${committed.epoch} archived (${committed.turnCount} messages, ~${committed.tokensBefore.toLocaleString()} tok${afterText}) to ${committed.archivePath}.`,
-				`Recent working turns remain in context. Call read_previous_session (action: "list" | "search" | "read") if you need exact details from earlier archived turns.`,
 			].join("\n");
-
-		pi.sendMessage({
-			customType: HANDOFF_CONTEXT_MESSAGE_TYPE,
-			content: [{ type: "text", text: notice }],
-			display: true,
-			details: committed,
-		}, { triggerTurn: false });
+			pi.sendMessage({
+				customType: HANDOFF_CONTEXT_MESSAGE_TYPE,
+				content: [{ type: "text", text: notice }],
+				display: true,
+				details: committed,
+			}, { triggerTurn: false });
+		}
 
 		notify(
 			ctx,
 			`${committed.cleanSlate ? "Handoff" : "Compaction"} complete: archived Epoch #${committed.epoch} (~${committed.tokensBefore.toLocaleString()} tok${afterText}). Use /handoff-history to read back.`,
 			"info",
 		);
+	});
+
+	pi.on("context", (event, ctx) => {
+		const hasExplicitHandoffMessage = event.messages.some(
+			(message) => message.role === "custom" && message.customType === HANDOFF_CONTEXT_MESSAGE_TYPE,
+		);
+		if (hasExplicitHandoffMessage) {
+			return undefined;
+		}
+		let summaryIndex = -1;
+		for (let i = event.messages.length - 1; i >= 0; i--) {
+			if (event.messages[i]?.role === "compactionSummary") {
+				summaryIndex = i;
+				break;
+			}
+		}
+		if (summaryIndex === -1) {
+			return undefined;
+		}
+		const target = event.messages[summaryIndex];
+		if (!target || target.role !== "compactionSummary" || target.summary.includes(ARCHIVE_REMINDER_MARKER)) {
+			return undefined;
+		}
+		const latestMeta = findLatestArchivedEpochMeta(ctx.sessionManager.getBranch());
+		if (!latestMeta) {
+			return undefined;
+		}
+		const nextMessages = [...event.messages];
+		nextMessages[summaryIndex] = {
+			...target,
+			summary: `${target.summary}\n\n---\n${formatCompactionSummaryArchiveFooter(latestMeta)}`,
+		};
+		return { messages: nextMessages };
 	});
 
 	pi.on("tool_execution_end", (event) => {
