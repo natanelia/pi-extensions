@@ -12,6 +12,10 @@
       "./src/index.ts"
     ]
   },
+  "scripts": {
+    "test": "node --experimental-strip-types --test test/threshold.test.ts test/handoff-archive.test.ts",
+    "test:integration": "node --experimental-strip-types --test test/extension.test.ts"
+  },
   "peerDependencies": {
     "@earendil-works/pi-coding-agent": ">=0.84.0"
   }

@@ -28,7 +28,7 @@
   },
   "scripts": {
     "typecheck": "tsc --noEmit",
-    "test": "node --experimental-strip-types --test packages/pi-model-tps/test/model-tps.test.ts packages/pi-compact-at/test/threshold.test.ts && npm run test -w @nat/pi-compact-tool-paths && npm run test -w @nat/pi-fast && npm run test -w @nat/pi-antigravity"
+    "test": "node --experimental-strip-types --test packages/pi-model-tps/test/model-tps.test.ts packages/pi-compact-at/test/threshold.test.ts packages/pi-compact-at/test/handoff-archive.test.ts && npm run test -w @nat/pi-compact-tool-paths && npm run test -w @nat/pi-fast && npm run test -w @nat/pi-antigravity"
   },
   "peerDependencies": {
     "@earendil-works/pi-ai": ">=0.84.0",
