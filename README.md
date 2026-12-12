@@ -15,6 +15,7 @@ A collection of Pi extensions.
 - `@nat/pi-model-tps` — inline model throughput display in tokens per second.
 - `@nat/pi-prevent-sleep` — keep macOS awake with `caffeinate` while the agent is working.
 - `@nat/pi-compact-tool-paths` — shorten workspace paths in tool-call history.
+- [`@nat/pi-output`](./packages/pi-output/README.md) folds repeated progress lines on request and keeps a private copy of the original.
 
 ## Install
 
@@ -58,6 +59,22 @@ full task contract.
 - `prevent-sleep` starts automatically on `agent_start` and stops when the agent is idle.
 
 Cursor models use exact IDs such as `cursor/gpt-5.6-sol-medium` or `cursor/cursor-grok-4.5-medium`.
+
+## Orca status helper
+
+Use this optional command to check local Orca work. From this repository, run:
+
+```bash
+npm run orca:status -- --bot "ExampleBot" --item 42 --text
+```
+
+The helper runs `bot item list`, `bot work list` and `worktree ps` in parallel.
+Add `--item` to include one item. Omit `--text` for JSON. The package also exposes
+an `orca-status` executable when installed as a Node package.
+
+- The helper makes fresh, local, read-only requests. It reports errors and gaps in coverage.
+- It omits terminal previews and redacts common credential formats in summaries. It can still include local paths and other private status details. Review output before sharing it.
+- If the helper is not available, use the native Orca CLI. Use that CLI for writes and remote hosts too.
 
 ## Development
 

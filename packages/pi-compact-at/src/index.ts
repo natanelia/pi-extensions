@@ -1,3 +1,4 @@
+import { checkpoints } from "./checkpoints.ts";
 import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { Type } from "@earendil-works/pi-ai";
@@ -19,6 +20,12 @@ import {
 	type HandoffEpochMeta,
 } from "./handoff-archive.ts";
 import {
+	buildCompactionInstructions,
+	collectRecoveryPointers,
+	formatRecoveryHandoffFooter,
+	RECOVERY_FOOTER_MARKER,
+} from "./recovery.ts";
+import {
 	hasCrossedCompactionThreshold,
 	POST_COMPACTION_TOKEN_SENTINEL,
 	resolveSmartThresholds,
@@ -34,17 +41,6 @@ const DEFAULT_MAX_CONSECUTIVE_AUTO_COMPACTIONS = 2;
 const CONFIG_FILE = "compact-at.json";
 const CONTINUATION_MESSAGE =
 	"Continue the task from the compacted context above. If you need exact details, wording, or tool outputs from an archived segment, call read_previous_session. If the task is already complete, do not repeat completed actions.";
-const ARCHIVE_REMINDER_MARKER = "read_previous_session";
-
-function formatCompactionSummaryArchiveFooter(meta: HandoffEpochMeta): string {
-	const readCount = Array.isArray(meta.readFiles) ? meta.readFiles.length : 0;
-	const modCount = Array.isArray(meta.modifiedFiles) ? meta.modifiedFiles.length : 0;
-	return [
-		`[Archived Epoch #${meta.epoch} -> ${meta.archivePath} (${readCount} files already inspected, ${modCount} modified)]`,
-		'- Earlier verbatim turns and outputs are archived; call read_previous_session (action: "search" | "read" | "list") if you need an exact snippet.',
-		"- Do not bulk re-read files already listed above; inspect only the specific missing line range or begin implementing now.",
-	].join("\n");
-}
 
 function findLatestArchivedEpochMeta(branchEntries: readonly unknown[]): HandoffEpochMeta | undefined {
 	for (let i = branchEntries.length - 1; i >= 0; i--) {
@@ -58,16 +54,6 @@ function findLatestArchivedEpochMeta(branchEntries: readonly unknown[]): Handoff
 	}
 	return undefined;
 }
-
-const HANDOFF_BRIEF_INSTRUCTIONS = [
-	"Write a crisp, high-signal handoff brief for a clean-slate continuation inside the same Pi session.",
-	"Older verbatim turns and images are archived and readable via the read_previous_session tool, so omit fluff and capture:",
-	"1. Goal and user requirements",
-	"2. Completed work (with exact repo-relative file paths and checks run)",
-	"3. Current state and exact output of the latest edits or tool results",
-	"4. Key decisions, constraints, and invariants not to revert",
-	"5. Exact immediate next step",
-].join("\n");
 
 export type CompactMode = "handoff" | "compact";
 
@@ -236,6 +222,8 @@ export default function (pi: ExtensionAPI) {
 	let compactionRequested = false;
 	let forceHandoffOnce = false;
 	let pendingHandoff: (HandoffEpochMeta & { cleanSlate: boolean }) | undefined;
+	let progress = checkpoints();
+	let progressNotice: { content: string; timestamp: number } | undefined;
 	let turnsSinceCompaction = Number.MAX_SAFE_INTEGER;
 	let consecutiveAutoCompactions = 0;
 	let pausedNotified = false;
@@ -285,7 +273,7 @@ export default function (pi: ExtensionAPI) {
 
 	const runCompaction = (
 		ctx: ExtensionContext,
-		options: { continueTask: boolean; customInstructions?: string; forceHandoff?: boolean; isAutoTrigger?: boolean },
+		options: { continueTask: boolean; customInstructions?: string; focus?: string; forceHandoff?: boolean; isAutoTrigger?: boolean },
 	) => {
 		if (compactionRequested) {
 			return;
@@ -295,7 +283,15 @@ export default function (pi: ExtensionAPI) {
 			forceHandoffOnce = true;
 		}
 		const cleanSlate = options.forceHandoff === true || (config.mode === "handoff" && config.autoCleanSlate);
-		const customInstructions = options.customInstructions ?? (cleanSlate ? HANDOFF_BRIEF_INSTRUCTIONS : undefined);
+		const hasPreviousSummary = ctx.sessionManager.getBranch().some((entry) => entry.type === "compaction");
+		const customInstructions =
+			options.customInstructions ??
+			buildCompactionInstructions({
+				cleanSlate,
+				archiveEnabled: options.forceHandoff === true || config.mode === "handoff",
+				hasPreviousSummary,
+				focus: options.focus,
+			});
 
 		ctx.compact({
 			...(customInstructions ? { customInstructions } : {}),
@@ -342,6 +338,15 @@ export default function (pi: ExtensionAPI) {
 		}
 
 		const thresholds = getThresholds(ctx);
+		const isDiscretionaryIdle =
+			isIdleBoundary &&
+			thresholds.idleTokens < thresholds.activeTokens &&
+			currentTokens <= thresholds.activeTokens;
+		// Never interrupt a pending follow-up/steering reply for discretionary idle cleanup;
+		// hard active thresholds, price cliffs, explicit compaction, and overflow remain immediate.
+		if (isDiscretionaryIdle && ctx.hasPendingMessages()) {
+			return;
+		}
 		const targetThreshold = isIdleBoundary ? thresholds.idleTokens : thresholds.activeTokens;
 		const crossedActive = hasCrossedCompactionThreshold(
 			currentTokens,
@@ -381,10 +386,13 @@ export default function (pi: ExtensionAPI) {
 			return;
 		}
 
-		runCompaction(ctx, { continueTask, isAutoTrigger: !isIdleBoundary });
+		// Native compaction aborts the loop. Resume so any pending reply can be answered.
+		runCompaction(ctx, { continueTask: continueTask || ctx.hasPendingMessages(), isAutoTrigger: !isIdleBoundary });
 	};
 
 	pi.on("session_start", () => {
+		progress = checkpoints();
+		progressNotice = undefined;
 		refreshConfig();
 		previousTokens = undefined;
 		compactionRequested = false;
@@ -398,6 +406,8 @@ export default function (pi: ExtensionAPI) {
 
 	pi.on("before_agent_start", (event) => {
 		if (event.prompt !== CONTINUATION_MESSAGE) {
+			progress.newPrompt();
+			progressNotice = undefined;
 			consecutiveAutoCompactions = 0;
 			pausedNotified = false;
 		}
@@ -467,6 +477,8 @@ export default function (pi: ExtensionAPI) {
 	});
 
 	pi.on("session_compact", (_event, ctx) => {
+		progress = checkpoints();
+		progressNotice = undefined;
 		turnsSinceCompaction = 0;
 		const tokensAfter = ctx.getContextUsage()?.tokens;
 		previousTokens = typeof tokensAfter === "number" ? tokensAfter : POST_COMPACTION_TOKEN_SENTINEL;
@@ -508,12 +520,9 @@ export default function (pi: ExtensionAPI) {
 	});
 
 	pi.on("context", (event, ctx) => {
-		const hasExplicitHandoffMessage = event.messages.some(
-			(message) => message.role === "custom" && message.customType === HANDOFF_CONTEXT_MESSAGE_TYPE,
-		);
-		if (hasExplicitHandoffMessage) {
-			return undefined;
-		}
+		const progressMessages = progressNotice
+			? [...event.messages, { role: "custom" as const, customType: "progress-check", display: false, ...progressNotice }]
+			: undefined;
 		let summaryIndex = -1;
 		for (let i = event.messages.length - 1; i >= 0; i--) {
 			if (event.messages[i]?.role === "compactionSummary") {
@@ -522,20 +531,29 @@ export default function (pi: ExtensionAPI) {
 			}
 		}
 		if (summaryIndex === -1) {
-			return undefined;
+			return progressMessages ? { messages: progressMessages } : undefined;
 		}
 		const target = event.messages[summaryIndex];
-		if (!target || target.role !== "compactionSummary" || target.summary.includes(ARCHIVE_REMINDER_MARKER)) {
-			return undefined;
+		if (!target || target.role !== "compactionSummary" || target.summary.includes(RECOVERY_FOOTER_MARKER)) {
+			return progressMessages ? { messages: progressMessages } : undefined;
 		}
-		const latestMeta = findLatestArchivedEpochMeta(ctx.sessionManager.getBranch());
-		if (!latestMeta) {
-			return undefined;
+		const hasExplicitHandoffMessage = event.messages.some(
+			(message) => message.role === "custom" && message.customType === HANDOFF_CONTEXT_MESSAGE_TYPE,
+		);
+		const branchEntries = ctx.sessionManager.getBranch();
+		const latestMeta = findLatestArchivedEpochMeta(branchEntries);
+		const snapshot = collectRecoveryPointers(branchEntries, ctx.cwd);
+		const footer = formatRecoveryHandoffFooter(snapshot, {
+			meta: latestMeta,
+			includeArchiveHeader: !hasExplicitHandoffMessage,
+		});
+		if (!footer) {
+			return progressMessages ? { messages: progressMessages } : undefined;
 		}
-		const nextMessages = [...event.messages];
+		const nextMessages = progressMessages ?? [...event.messages];
 		nextMessages[summaryIndex] = {
 			...target,
-			summary: `${target.summary}\n\n---\n${formatCompactionSummaryArchiveFooter(latestMeta)}`,
+			summary: `${target.summary}\n\n---\n${footer}`,
 		};
 		return { messages: nextMessages };
 	});
@@ -548,6 +566,7 @@ export default function (pi: ExtensionAPI) {
 	});
 
 	pi.on("turn_end", (event, ctx) => {
+		progressNotice = undefined;
 		const continueTask = event.toolResults.some((result) => !terminatingToolCalls.has(result.toolCallId));
 		terminatingToolCalls.clear();
 		if (
@@ -561,6 +580,10 @@ export default function (pi: ExtensionAPI) {
 		}
 		const isIdleBoundary = event.message.stopReason === "stop" && !continueTask;
 		checkCompaction(ctx, continueTask, isIdleBoundary);
+		if (continueTask && !compactionRequested) {
+			const content = progress.advance(ctx.getContextUsage()?.tokens ?? null);
+			if (content) progressNotice = { content, timestamp: Date.now() };
+		}
 	});
 
 	pi.registerTool({
@@ -602,11 +625,8 @@ export default function (pi: ExtensionAPI) {
 	pi.registerCommand("handoff", {
 		description: "Run an immediate clean-slate in-session handoff (archive + readback) in this Pi session",
 		handler: async (args, ctx) => {
-			const focus = args.trim();
-			const customInstructions = focus
-				? `${HANDOFF_BRIEF_INSTRUCTIONS}\n\nFocus for the next epoch:\n${focus}`
-				: HANDOFF_BRIEF_INSTRUCTIONS;
-			runCompaction(ctx, { continueTask: false, customInstructions, forceHandoff: true });
+			const focus = args.trim() || undefined;
+			runCompaction(ctx, { continueTask: false, focus, forceHandoff: true });
 		},
 	});
 
@@ -719,6 +739,12 @@ export default function (pi: ExtensionAPI) {
 	});
 }
 
+export {
+	buildCompactionInstructions,
+	collectRecoveryPointers,
+	formatRecoveryHandoffFooter,
+	RECOVERY_FOOTER_MARKER,
+} from "./recovery.ts";
 export {
 	hasCrossedCompactionThreshold,
 	POST_COMPACTION_TOKEN_SENTINEL,

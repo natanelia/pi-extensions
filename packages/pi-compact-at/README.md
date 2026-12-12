@@ -12,11 +12,18 @@ Smart, pricing- and phase-aware compaction with archived previous-session readba
 
 ## In-session handoff & readback
 
-- **Automatic compaction**: archives the active epoch to `~/.pi/agent/handoff-archives/<sessionId>/epoch-NNN.json` (base64 images stripped), keeps Pi's `keepRecentTokens` cut point intact (`autoCleanSlate: false`), attaches a cache-stable archive and anti-re-read footer directly inside the `compactionSummary` via the `context` hook (never emitting a deferred `custom_message` after a `toolResult`), and enforces a 6-turn cooldown plus a 2-compaction consecutive mid-task cap.
+- **Automatic compaction**: archives earlier turns, keeps Pi's recent turns by default, and asks Pi's native summarizer to preserve the current goal, open questions, verified results, and next action. It does not make a separate model call.
+- **Recovery handoff**: the [Recovery Handoff] footer in the summary identifies full, partial, failed, and changed reads on the active branch. It marks shell checks as time-sensitive. It does not replace an explicit read or save another copy of the tool output. File freshness uses modification times for up to 30 recent files, not a content comparison. It omits files it cannot check.
+- **Idle cleanup**: waits for queued replies when compaction is discretionary. It does not defer hard limits or overflow recovery.
 - **Manual `/handoff [focus]`**: archives the active epoch and resets to a 100% clean slate (`firstKeptEntryId` points to a zero-token boundary entry) in the same Pi session ID.
+- **Native `/compact [focus]`**: keeps Pi's own instructions and adds the recovery footer to the resulting summary when available.
 - **Readback**: `read_previous_session` tool (`list`, `search`, `read`) and `/handoff-history`.
+
+## Progress checks
+
+While tools are still running, Pi adds a short progress check at 15, 30 and 50 tool turns per user request. At 80k context tokens, it suggests a checkpoint. At 110k it suggests a phase handoff only if substantial work remains. Each context notice occurs once per in-memory epoch. Reloading or compacting starts a new epoch. These messages do not start a turn, write a file, or trigger compaction. Skip a handoff near completion or during stateful debugging. The 3,500-character brief is guidance, not a hard cut that could remove evidence.
 
 ## Tests
 
 - `npm test -w @nat/pi-compact-at`
-- `npm run test:integration -w @nat/pi-compact-at`
+- `npm run test:integration -w @nat/pi-compact-at` (requires `pi-bolt` on PATH or `PI_BOLT_TEST_BIN`)
