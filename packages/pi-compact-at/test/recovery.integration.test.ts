@@ -118,6 +118,7 @@ async function startOfflineSession(
 		],
 		{ cwd: dir, env: { ...process.env, PI_CODING_AGENT_DIR: dir, PI_TELEMETRY: "0" }, stdio: ["pipe", "pipe", "pipe"] },
 	);
+	const closed = new Promise<void>((resolve) => child.once("close", () => resolve()));
 	const events: Record<string, unknown>[] = [];
 	let stderr = "";
 	child.stderr.on("data", (d) => { stderr += d; });
@@ -127,7 +128,7 @@ async function startOfflineSession(
 	t.after(async () => {
 		child.kill("SIGTERM");
 		const timer = globalThis.setTimeout(() => child.kill("SIGKILL"), 2000);
-		await once(child, "close");
+		await closed;
 		globalThis.clearTimeout(timer);
 		server.closeAllConnections();
 		await new Promise<void>((r) => server.close(() => r()));
@@ -200,7 +201,7 @@ test("never delays hard active threshold compaction even when a follow-up messag
 	const s = await startOfflineSession(t, {
 		compactionSettings: { keepRecentTokens: 250 },
 		compactAtConfig: { thresholdTokens: 200_000, idleThresholdTokens: 150_000, mode: "handoff", autoCleanSlate: false },
-		onChatTurn: async (turn, _payload, { cmd }) => {
+		onChatTurn: async (turn, payload, { cmd }) => {
 			if (turn === 1) return { tokens: 50_000, content: "Initial work. " + PAD };
 			if (turn === 2) {
 				if (!queued) {
@@ -210,7 +211,9 @@ test("never delays hard active threshold compaction even when a follow-up messag
 				}
 				return { tokens: 250_000, content: "Crossed hard active limit." };
 			}
-			summariesBeforeFollowUp = s.captured.filter((c) => c.kind === "summary").length;
+			if (JSON.stringify(payload.messages).includes("Queued while over hard active limit")) {
+				summariesBeforeFollowUp = s.captured.filter((c) => c.kind === "summary").length;
+			}
 			return { tokens: 1500, content: "Handled after hard-limit compaction." };
 		},
 	});
@@ -218,11 +221,8 @@ test("never delays hard active threshold compaction even when a follow-up messag
 	await s.cmd("prompt", { message: "Phase 1 " + PAD });
 	await s.waitFor(() => s.events.some((e) => e.type === "agent_settled"), "p1");
 	await s.cmd("prompt", { message: "Phase 2 " + PAD });
-	await s.waitFor(() => s.events.some((e) => e.type === "compaction_end"), "hard compaction");
-	await delay(100);
-
-	assert.ok(s.captured.filter((c) => c.kind === "summary").length >= 1);
-	assert.notEqual(summariesBeforeFollowUp, 0);
+	await s.waitFor(() => summariesBeforeFollowUp !== -1, "queued follow-up after hard compaction");
+	assert.ok(summariesBeforeFollowUp > 0, "the summary must precede the queued follow-up");
 });
 
 test("flags externally modified file as STALE in post-compaction context and allows explicit refresh read", { timeout: 20000 }, async (t) => {
@@ -265,4 +265,21 @@ test("flags externally modified file as STALE in post-compaction context and all
 
 	const rawLines = await readFile(s.sessionPath, "utf8");
 	assert.ok(rawLines.includes("TIMEOUT = 30"), "original session history must remain intact");
+});
+
+
+test("sends the progress notice in the next request in an active tool loop", { timeout: 20000 }, async (t) => {
+	let nextRequest = "";
+	const s = await startOfflineSession(t, {
+		files: { "fixture.txt": "fixture" },
+		onChatTurn: async (turn, payload) => {
+			if (turn <= 15) return { toolCalls: [{ name: "read", arguments: { path: "fixture.txt" } }] };
+			nextRequest = JSON.stringify(payload.messages);
+			return { content: "Done" };
+		},
+	});
+	await s.cmd("prompt", { message: "Read the fixture through a tool loop" });
+	await s.waitFor(() => s.events.some((e) => e.type === "agent_settled"), "tool loop");
+	assert.equal(s.captured.length, 16, "the notice must not start another turn");
+	assert.match(nextRequest, /Turn 15: check progress/);
 });

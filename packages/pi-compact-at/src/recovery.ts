@@ -1,5 +1,6 @@
 import { statSync } from "node:fs";
-import { isAbsolute, relative, resolve } from "node:path";
+import { homedir } from "node:os";
+import { isAbsolute, join, relative, resolve, sep } from "node:path";
 import type { SessionEntry } from "@earendil-works/pi-coding-agent";
 import { brief } from "./checkpoints.ts";
 import type { HandoffEpochMeta } from "./handoff-archive.ts";
@@ -15,6 +16,7 @@ const MTIME_TOLERANCE_MS = 50;
 
 export interface CompactionInstructionOptions {
 	cleanSlate: boolean;
+	archiveEnabled?: boolean;
 	hasPreviousSummary: boolean;
 	focus?: string;
 }
@@ -27,7 +29,8 @@ export function buildCompactionInstructions(options: CompactionInstructionOption
 	const lines: string[] = [
 		options.cleanSlate
 			? brief
-			: "Produce an actionable resume checkpoint for continuing this task. Older verbatim turns are archived and readable via read_previous_session.",
+			: "Produce an actionable resume checkpoint for continuing this task.",
+		...(options.archiveEnabled ? ["If older turns are archived, exact text is available via read_previous_session."] : []),
 		"Capture only high-signal state needed for the next correct action:",
 		"1. Current goal and user corrections: state the latest active user goal; treat newer user corrections as authoritative and retire superseded requests.",
 		"2. Constraints and pending asks: preserve hard constraints, invariants not to revert, and any unanswered user questions or pending asks.",
@@ -91,10 +94,11 @@ export interface RecoveryPointerSnapshot {
 
 function normalizeToolPath(rawPath: string, cwd?: string): { displayPath: string; resolvedPath: string } {
 	const cleaned = rawPath.trim().replace(/^@/, "");
+	const expanded = cleaned === "~" ? homedir() : cleaned.startsWith("~/") || cleaned.startsWith("~" + sep) ? join(homedir(), cleaned.slice(2)) : cleaned;
 	if (!cwd) {
-		return { displayPath: cleaned, resolvedPath: cleaned };
+		return { displayPath: cleaned, resolvedPath: expanded };
 	}
-	const resolvedPath = isAbsolute(cleaned) ? resolve(cleaned) : resolve(cwd, cleaned);
+	const resolvedPath = isAbsolute(expanded) ? resolve(expanded) : resolve(cwd, expanded);
 	const rel = relative(cwd, resolvedPath);
 	const insideCwd = rel !== "" && !rel.startsWith("..") && !isAbsolute(rel);
 	const displayPath = insideCwd ? rel.replace(/\\/g, "/") : cleaned;
@@ -132,7 +136,7 @@ function extractResultMeta(content: unknown): { text: string; hasImage: boolean 
 
 function inferReadCoverage(
 	args: Record<string, unknown>,
-	result: { isError: boolean; text: string; hasImage: boolean } | undefined,
+	result: { isError: boolean; text: string; hasImage: boolean; firstLineExceedsLimit: boolean } | undefined,
 ): { coverage: ReadCoverage; range?: string } {
 	if (!result || result.isError) {
 		return { coverage: "failed" };
@@ -145,7 +149,10 @@ function inferReadCoverage(
 	const limit = typeof args.limit === "number" && Number.isFinite(args.limit) ? Math.floor(args.limit) : undefined;
 
 	// Inspect only structural truncation metadata from read output — never copy file text.
-	const resultText = result?.text ?? "";
+	const resultText = result.text;
+	if (result.firstLineExceedsLimit || /^\[Line \d+ is [^\n]+, exceeds [^\n]+ limit\. Use bash:/i.test(resultText)) {
+		return { coverage: "partial", range: "line exceeds read limit" };
+	}
 	const showingMatch = /\[Showing lines (\d+)-(\d+) of (\d+)/i.exec(resultText);
 	if (showingMatch) {
 		const start = Number(showingMatch[1]);
@@ -230,21 +237,23 @@ export function collectRecoveryPointers(
 	const omittedIds = collectOmittedEntryIds(branchEntries);
 
 	// Index toolResult metadata by toolCallId across the branch (structural metadata only).
-	const toolResultsById = new Map<string, { isError: boolean; text: string; hasImage: boolean; tsMs: number }>();
+	const toolResultsById = new Map<string, { isError: boolean; text: string; hasImage: boolean; firstLineExceedsLimit: boolean; tsMs: number }>();
 	for (const entry of branchEntries) {
 		if (entry.type !== "message" || omittedIds.has(entry.id)) continue;
 		const msg = entry.message as unknown as Record<string, unknown>;
 		if (msg.role !== "toolResult" || typeof msg.toolCallId !== "string") continue;
 		const { text, hasImage } = extractResultMeta(msg.content);
+		const details = msg.details as { truncation?: { firstLineExceedsLimit?: boolean } } | undefined;
 		toolResultsById.set(msg.toolCallId, {
 			isError: msg.isError === true,
 			text,
 			hasImage,
+			firstLineExceedsLimit: details?.truncation?.firstLineExceedsLimit === true,
 			tsMs: parseEntryTimestampMs(entry, msg),
 		});
 	}
 
-	const inspectedByKey = new Map<string, FileEvidencePointer>();
+	const inspectedByKey = new Map<string, FileEvidencePointer & { observedRanges?: { range: string; tsMs: number }[] }>();
 	const modifiedByKey = new Map<string, ModifiedFilePointer>();
 	let volatileChecks = 0;
 	let failedChecks = 0;
@@ -297,14 +306,15 @@ export function collectRecoveryPointers(
 						order: seq,
 					});
 				} else {
-					const ranges = prev && prev.coverage === "partial" && !prev.staleReason ? [...prev.ranges] : [];
-					if (range && !ranges.includes(range)) ranges.push(range);
+					const previousRanges = prev?.coverage === "partial" && !prev.staleReason ? prev.observedRanges ?? [] : [];
+					const observedRanges = range ? [...previousRanges.filter(value => value.range !== range).slice(-1), { range, tsMs }] : [];
 					inspectedByKey.set(key, {
 						displayPath,
 						resolvedPath,
 						coverage: "partial",
-						ranges: ranges.slice(-2),
-						tsMs,
+						ranges: observedRanges.map(value => value.range),
+						observedRanges,
+						tsMs: Math.min(tsMs, ...observedRanges.map(value => value.tsMs)),
 						isSkill: isSkillPath(displayPath),
 						order: seq,
 					});
@@ -498,5 +508,6 @@ export function formatRecoveryHandoffFooter(
 	if (joined.length <= MAX_FOOTER_CHARS) {
 		return joined;
 	}
-	return `${joined.slice(0, MAX_FOOTER_CHARS - 28).trimEnd()}\n... [recovery handoff capped]`;
+	const suffix = "\n... [recovery handoff capped]";
+	return joined.slice(0, MAX_FOOTER_CHARS - suffix.length).trimEnd() + suffix;
 }

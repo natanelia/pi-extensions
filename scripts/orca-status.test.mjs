@@ -39,7 +39,7 @@ function makeFixture(t, scriptBody) {
   const cwdDir = join(dir, "cwd with spaces");
   mkdirSync(binDir, { recursive: true, mode: 0o700 });
   mkdirSync(cwdDir, { recursive: true, mode: 0o700 });
-  const binPath = join(binDir, "orca mock");
+  const binPath = join(binDir, "orca mock.cjs");
   writeFileSync(binPath, "#!/usr/bin/env node\n" + scriptBody + "\n", { mode: 0o700 });
   chmodSync(binPath, 0o700);
   return { dir, binPath, cwdDir };
@@ -341,7 +341,7 @@ if (mode === "no_active") {
 
 test("a nonzero Orca exit is a failure even with an ok JSON payload", async (t) => {
   const { binPath, cwdDir } = makeFixture(t, `
-process.stdout.write(JSON.stringify({ ok: true, result: {} }));
+process.stdout.write(JSON.stringify({ ok: true, result: { items: [], worktrees: [] } }));
 if (process.argv.slice(2, 5).join(" ") === "bot work list") process.exitCode = 7;
 `);
   const res = await runCli(["--bot", "ExampleBot"], {
@@ -456,4 +456,64 @@ test("question falls back to sanitized text when gist is absent", async () => {
   const { exitCode, payload } = await collectOrcaStatus(opts, { runner: fakeRunner });
   assert.equal(exitCode, 0);
   assert.equal(payload.attention.needsYou[0].gist, "Approve deploy with Bearer [REDACTED]?");
+});
+
+test("rejects missing flag values before starting the CLI", async () => {
+  const res = await runCli(["--bot", "--text"], { env: { ...process.env, ORCA_CLI_COMMAND: "/nonexistent-orca" } });
+  assert.equal(res.exitCode, 2);
+  assert.match(res.stderr, /Missing value for --bot/);
+  assert.equal(parseArgs(["--bot=--text"]).bot, "--text");
+});
+
+test("redacts quoted assignments, including spaces and escaped quotes", () => {
+  const result = sanitizeText(String.raw`password="two \"words" token='other words'`);
+  assert.equal(result, "password=[REDACTED] token=[REDACTED]");
+});
+
+test("enforces the command deadline despite a child ignoring SIGTERM", async (t) => {
+  const { binPath, cwdDir } = makeFixture(t, `
+process.on("SIGTERM", () => {});
+setTimeout(() => process.stdout.write(JSON.stringify({ok:true,result:{items:[],worktrees:[]}})), 1500);
+`);
+  const res = await runCli(["--bot", "ExampleBot", "--timeout-ms", "500"], {
+    cwd: cwdDir,
+    env: { ...process.env, ORCA_CLI_COMMAND: binPath },
+  });
+  assert.equal(JSON.parse(res.stdout).sources.work.error.code, "timeout");
+  assert.ok(JSON.parse(res.stdout).sources.work.durationMs < 1250);
+});
+
+test("rejects a null worktree inventory without rejecting empty arrays", async (t) => {
+  const { binPath, cwdDir } = makeFixture(t, `
+const result = process.argv[2] === "worktree" ? null : {items: []};
+process.stdout.write(JSON.stringify({ ok: true, result }));
+`);
+  const res = await runCli(["--bot", "ExampleBot"], {cwd: cwdDir, env: {...process.env, ORCA_CLI_COMMAND: binPath}});
+  const data = JSON.parse(res.stdout);
+  assert.equal(res.exitCode, 1);
+  assert.equal(data.status, "partial");
+  assert.equal(data.sources.worktrees.error.code, "unexpected_payload");
+  assert.equal(data.coverage.complete, false);
+});
+
+test("qualifies idle results when inventory is paginated", async () => {
+  const runner = async (_command, args) => ({ok: true, result: args[0] === "worktree" ? {worktrees: []} : args[1] === "item" ? {items: [], nextCursor: "next"} : {items: []}});
+  const {payload} = await collectOrcaStatus(parseArgs(["--bot", "ExampleBot"]), {runner});
+  assert.equal(payload.attention.hasActiveWork, null);
+  assert.doesNotMatch(formatTextSummary(payload), /No active local items/);
+});
+
+test("includes an explicit decision item and shows item and failure totals in text", async () => {
+  const opts = parseArgs(["--bot", "ExampleBot", "--status", "done", "--item", "42"]);
+  const item = {uid: "item-42", number: 42, title: "Review the result", status: "needs_you", question: {gist: "Choose a result"}};
+  const runner = (list) => async (_command, args) => ({ok: true, result: args[0] === "worktree" ? {worktrees: []} : args[2] === "show" ? {item} : args[1] === "item" ? {items: list} : {items: Array.from({length: 21}, (_, i) => ({id: String(i), state: "failed"}))}});
+  for (const list of [[], [{...item, status: "done", question: null}]]) {
+    const {payload} = await collectOrcaStatus(opts, {runner: runner(list)});
+    assert.deepEqual(payload.attention.needsYou.map(it => it.number), [42]);
+    assert.match(formatTextSummary(payload), /failed=21\b/);
+  }
+  item.status = "in_progress";
+  item.question = null;
+  const {payload} = await collectOrcaStatus(opts, {runner: runner([])});
+  assert.match(formatTextSummary(payload), /item #42.*in_progress/);
 });

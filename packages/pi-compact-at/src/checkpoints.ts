@@ -7,17 +7,18 @@ export function checkpoints() {
 		newPrompt() { turns = 0; },
 		advance(tokens: number | null) {
 			turns++;
+			const notices: string[] = [];
 			if (tokens !== null && tokens >= 110_000 && level < 2) {
 				level = 2;
-				return "If substantial work remains, suggest /handoff at the next phase boundary. Skip this near completion or during stateful debugging. " + brief;
-			}
-			if (tokens !== null && tokens >= 80_000 && level < 1) {
+				notices.push("If substantial work remains, suggest /handoff at the next phase boundary. Skip this near completion or during stateful debugging. " + brief);
+			} else if (tokens !== null && tokens >= 80_000 && level < 1) {
 				level = 1;
-				return "If substantial work remains, keep a checkpoint at a safe boundary. Do not interrupt debugging. " + brief;
+				notices.push("If substantial work remains, keep a checkpoint at a safe boundary. Do not interrupt debugging. " + brief);
 			}
 			if ([15, 30, 50].includes(turns)) {
-				return "Turn " + turns + ": check progress against the goal. If stuck, change approach or report the blocker. No status reply needed.";
+				notices.push("Turn " + turns + ": check progress against the goal. If stuck, change approach or report the blocker. No status reply needed.");
 			}
+			return notices.length ? notices.join("\n") : undefined;
 		},
 	};
 }

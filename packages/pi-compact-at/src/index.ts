@@ -223,6 +223,7 @@ export default function (pi: ExtensionAPI) {
 	let forceHandoffOnce = false;
 	let pendingHandoff: (HandoffEpochMeta & { cleanSlate: boolean }) | undefined;
 	let progress = checkpoints();
+	let progressNotice: { content: string; timestamp: number } | undefined;
 	let turnsSinceCompaction = Number.MAX_SAFE_INTEGER;
 	let consecutiveAutoCompactions = 0;
 	let pausedNotified = false;
@@ -287,6 +288,7 @@ export default function (pi: ExtensionAPI) {
 			options.customInstructions ??
 			buildCompactionInstructions({
 				cleanSlate,
+				archiveEnabled: options.forceHandoff === true || config.mode === "handoff",
 				hasPreviousSummary,
 				focus: options.focus,
 			});
@@ -384,11 +386,13 @@ export default function (pi: ExtensionAPI) {
 			return;
 		}
 
-		runCompaction(ctx, { continueTask, isAutoTrigger: !isIdleBoundary });
+		// Native compaction aborts the loop. Resume so any pending reply can be answered.
+		runCompaction(ctx, { continueTask: continueTask || ctx.hasPendingMessages(), isAutoTrigger: !isIdleBoundary });
 	};
 
 	pi.on("session_start", () => {
 		progress = checkpoints();
+		progressNotice = undefined;
 		refreshConfig();
 		previousTokens = undefined;
 		compactionRequested = false;
@@ -403,6 +407,7 @@ export default function (pi: ExtensionAPI) {
 	pi.on("before_agent_start", (event) => {
 		if (event.prompt !== CONTINUATION_MESSAGE) {
 			progress.newPrompt();
+			progressNotice = undefined;
 			consecutiveAutoCompactions = 0;
 			pausedNotified = false;
 		}
@@ -473,6 +478,7 @@ export default function (pi: ExtensionAPI) {
 
 	pi.on("session_compact", (_event, ctx) => {
 		progress = checkpoints();
+		progressNotice = undefined;
 		turnsSinceCompaction = 0;
 		const tokensAfter = ctx.getContextUsage()?.tokens;
 		previousTokens = typeof tokensAfter === "number" ? tokensAfter : POST_COMPACTION_TOKEN_SENTINEL;
@@ -514,6 +520,9 @@ export default function (pi: ExtensionAPI) {
 	});
 
 	pi.on("context", (event, ctx) => {
+		const progressMessages = progressNotice
+			? [...event.messages, { role: "custom" as const, customType: "progress-check", display: false, ...progressNotice }]
+			: undefined;
 		let summaryIndex = -1;
 		for (let i = event.messages.length - 1; i >= 0; i--) {
 			if (event.messages[i]?.role === "compactionSummary") {
@@ -522,11 +531,11 @@ export default function (pi: ExtensionAPI) {
 			}
 		}
 		if (summaryIndex === -1) {
-			return undefined;
+			return progressMessages ? { messages: progressMessages } : undefined;
 		}
 		const target = event.messages[summaryIndex];
 		if (!target || target.role !== "compactionSummary" || target.summary.includes(RECOVERY_FOOTER_MARKER)) {
-			return undefined;
+			return progressMessages ? { messages: progressMessages } : undefined;
 		}
 		const hasExplicitHandoffMessage = event.messages.some(
 			(message) => message.role === "custom" && message.customType === HANDOFF_CONTEXT_MESSAGE_TYPE,
@@ -539,9 +548,9 @@ export default function (pi: ExtensionAPI) {
 			includeArchiveHeader: !hasExplicitHandoffMessage,
 		});
 		if (!footer) {
-			return undefined;
+			return progressMessages ? { messages: progressMessages } : undefined;
 		}
-		const nextMessages = [...event.messages];
+		const nextMessages = progressMessages ?? [...event.messages];
 		nextMessages[summaryIndex] = {
 			...target,
 			summary: `${target.summary}\n\n---\n${footer}`,
@@ -557,6 +566,7 @@ export default function (pi: ExtensionAPI) {
 	});
 
 	pi.on("turn_end", (event, ctx) => {
+		progressNotice = undefined;
 		const continueTask = event.toolResults.some((result) => !terminatingToolCalls.has(result.toolCallId));
 		terminatingToolCalls.clear();
 		if (
@@ -572,7 +582,7 @@ export default function (pi: ExtensionAPI) {
 		checkCompaction(ctx, continueTask, isIdleBoundary);
 		if (continueTask && !compactionRequested) {
 			const content = progress.advance(ctx.getContextUsage()?.tokens ?? null);
-			if (content) pi.sendMessage({ customType: "progress-check", content, display: false }, { triggerTurn: false });
+			if (content) progressNotice = { content, timestamp: Date.now() };
 		}
 	});
 

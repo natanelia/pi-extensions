@@ -1,5 +1,8 @@
 import assert from "node:assert/strict";
+import { homedir } from "node:os";
+import { join } from "node:path";
 import { test } from "node:test";
+import { createReadTool } from "@earendil-works/pi-coding-agent";
 import type { SessionEntry } from "@earendil-works/pi-coding-agent";
 import { brief } from "../src/checkpoints.ts";
 import {
@@ -187,4 +190,55 @@ test("formatRecoveryHandoffFooter stays strictly bounded and branch-isolated wit
 	assert.match(footerA, /\(\+\d+ more inspected files omitted\)/);
 	assert.ok(footerB.includes("src/only-on-branch-b.ts"));
 	assert.ok(!footerB.includes("module-with-long-name"), "separate branch/cwd must not inherit pointers");
+});
+
+function snapshotReads(reads: { path: string; text: string; offset?: number; limit?: number }[], statFn: typeof import("node:fs").statSync) {
+	const entries = reads.flatMap(({text, ...args}, i) => {
+		const timestamp = 10_000 + i * 2000;
+		return [
+			makeMsgEntry("a" + i, null, new Date(timestamp).toISOString(), { role: "assistant", timestamp, content: [{ type: "toolCall", id: "r" + i, name: "read", arguments: args }] }),
+			makeMsgEntry("t" + i, "a" + i, new Date(timestamp).toISOString(), { role: "toolResult", toolCallId: "r" + i, content: [{ type: "text", text }] }),
+		];
+	});
+	entries.push({ type: "compaction", id: "cmp", parentId: entries.at(-1)!.id, timestamp: new Date(20_000).toISOString(), summary: "test", firstKeptEntryId: "cmp", tokensBefore: 200_000 });
+	return collectRecoveryPointers(entries, process.cwd(), statFn)!.inspected[0];
+}
+
+test("does not promise archived reads in compact-only mode", () => {
+	assert.doesNotMatch(buildCompactionInstructions({ cleanSlate: false, hasPreviousSummary: false }), /read_previous_session/);
+	assert.match(buildCompactionInstructions({ cleanSlate: false, hasPreviousSummary: false, archiveEnabled: true }), /read_previous_session/);
+});
+
+test("checks a home-relative read at the home path", () => {
+	const observed: string[] = [];
+	const stat = ((path: string) => { observed.push(path); return { mtimeMs: 9000 }; }) as unknown as typeof import("node:fs").statSync;
+	snapshotReads([{path: "~/fixture.txt", text: "fixture"}], stat);
+	assert.deepEqual(observed, [join(homedir(), "fixture.txt")]);
+});
+
+test("does not mark a native overlong-line result as a full read", async () => {
+	const p = import.meta.filename;
+	const tool = createReadTool(process.cwd(), {operations: {access: async () => {}, readFile: async () => Buffer.from("a".repeat(52_000))}});
+	const native = await tool.execute("fixture", {path: p});
+	assert.equal(native.details?.truncation?.firstLineExceedsLimit, true);
+	const output = native.content[0];
+	assert.ok(output?.type === "text");
+	const stat = (() => ({ mtimeMs: 9000 })) as unknown as typeof import("node:fs").statSync;
+	assert.equal(snapshotReads([{path: p, text: output.text}], stat).coverage, "partial");
+});
+
+test("a later partial read does not refresh a retained earlier range", () => {
+	const reads = [1, 11].map(offset => ({path: "fixture.txt", text: "fixture", offset, limit: 10}));
+	const stat = (() => ({ mtimeMs: 11_000 })) as unknown as typeof import("node:fs").statSync;
+	assert.equal(snapshotReads(reads, stat).staleReason, "changed on disk");
+	const latest = snapshotReads([...reads, { ...reads[0], offset: 21 }], stat);
+	assert.deepEqual(latest.ranges, ["L11-20", "L21-30"]);
+	assert.equal(latest.staleReason, undefined);
+});
+
+test("truncates the entire footer at the documented length", () => {
+	const meta = { epoch: 1, archivePath: "a".repeat(2000) } as Parameters<typeof formatRecoveryHandoffFooter>[1]["meta"];
+	const footer = formatRecoveryHandoffFooter(undefined, { meta, includeArchiveHeader: true })!;
+	assert.match(footer, /recovery handoff capped/);
+	assert.ok(footer.length <= 1900, "footer length: " + footer.length);
 });

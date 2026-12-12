@@ -13,7 +13,9 @@ test("progress checks are sparse and restart on a new task", () => {
 test("context milestones fire once per epoch, including jumps and coincident turns", () => {
 	const progress = checkpoints();
 	for (let i = 0; i < 14; i++) assert.equal(progress.advance(79_999), undefined);
-	assert.match(progress.advance(80_000)!, /checkpoint/);
+	const coincident = progress.advance(80_000)!;
+	assert.match(coincident, /checkpoint/);
+	assert.match(coincident, /Turn 15:/);
 	progress.newPrompt();
 	assert.equal(progress.advance(109_999), undefined);
 	assert.match(progress.advance(110_000)!, /handoff/);

@@ -23,6 +23,7 @@ const TERMINAL_WORK_STATES = new Set(["completed", "done", "canceled", "cancelle
 const FAILED_WORK_STATES = new Set(["failed", "error", "errored", "timed_out", "timeout"]);
 
 const SECRET_RULES = [
+  [/\b(password|passwd|secret|token|api[_-]?key)\s*([:=])\s*(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s,;'"\]]+)/gi, "$1$2[REDACTED]"],
   [/orca:\/\/pair\?[^\s"'<>]+/gi, "[REDACTED]"],
   [/\bBearer\s+[A-Za-z0-9._~+/-]+=*/gi, "Bearer [REDACTED]"],
   [/\b(?:glpat|glptt|gldt)-[A-Za-z0-9_-]{6,}\b/g, "[REDACTED]"],
@@ -31,7 +32,6 @@ const SECRET_RULES = [
   [/\bsk-[A-Za-z0-9_-]{8,}\b/g, "[REDACTED]"],
   [/\bxox[baprs]-[A-Za-z0-9-]{6,}\b/g, "[REDACTED]"],
   [/\bAKIA[0-9A-Z]{16}\b/g, "[REDACTED]"],
-  [/\b(password|passwd|secret|token|api[_-]?key)\s*([:=])\s*([^\s,;'"\]]+)/gi, "$1$2[REDACTED]"],
 ];
 
 export function resolveOrcaExecutable(env = process.env, platform = process.platform) {
@@ -104,7 +104,7 @@ export function parseArgs(argv) {
   };
 
   const nextValue = (i, flag) => {
-    if (i + 1 >= argv.length) throw new Error(`Missing value for ${flag}`);
+    if (i + 1 >= argv.length || argv[i + 1].startsWith("--") || argv[i + 1] === "-h") throw new Error(`Missing value for ${flag}`);
     return argv[i + 1];
   };
 
@@ -222,18 +222,20 @@ export function usageText() {
 function runOrcaJson(command, args, { cwd, env, timeoutMs }) {
   return new Promise((resolve) => {
     const start = performance.now();
-    execFile(
+    let timedOut = false;
+    const child = execFile(
       command,
       args,
       {
         cwd,
         env,
-        timeout: timeoutMs,
         maxBuffer: MAX_BUFFER_BYTES,
         encoding: "utf8",
         shell: false,
       },
       (err, stdout, stderr) => {
+        clearTimeout(deadline);
+        if (timedOut) return;
         const durationMs = Math.round((performance.now() - start) * 10) / 10;
         const rawOut = typeof stdout === "string" ? stdout.trim() : "";
         const rawErr = typeof stderr === "string" ? stderr.trim() : "";
@@ -283,12 +285,7 @@ function runOrcaJson(command, args, { cwd, env, timeoutMs }) {
         }
 
         if (err) {
-          const code =
-            err.killed && err.signal === "SIGTERM"
-              ? "timeout"
-              : typeof err.code === "string"
-                ? err.code
-                : "cli_error";
+          const code = typeof err.code === "string" ? err.code : "cli_error";
           const detail = rawErr || err.message || "Orca command failed";
           return resolve({
             ok: false,
@@ -317,6 +314,18 @@ function runOrcaJson(command, args, { cwd, env, timeoutMs }) {
         });
       }
     );
+    const deadline = setTimeout(() => {
+      timedOut = true;
+      child.kill("SIGKILL");
+      child.stdout?.destroy();
+      child.stderr?.destroy();
+      resolve({
+        ok: false,
+        durationMs: Math.round((performance.now() - start) * 10) / 10,
+        runtimeId: null,
+        error: { code: "timeout", message: "Orca command timed out", signal: "SIGKILL" },
+      });
+    }, timeoutMs);
   });
 }
 
@@ -475,6 +484,7 @@ function summarizeWorkResult(result, { includeIdle }) {
     countsByState,
     active,
     failed: shownFailed,
+    failedCount: totalFailed,
     failedTruncated: shownFailed.length < totalFailed,
     ...(includeIdle ? { completed } : {}),
   };
@@ -591,21 +601,24 @@ function summarizeWorktreesResult(result, { targetBot, includeIdle }) {
   };
 }
 
-function buildAttention({ items, work, worktrees, sources, coverage }) {
+function buildAttention({ items, item, work, worktrees, sources, coverage, itemStatusFilter }) {
+  const detail = item?.item;
+  const listedItems = items?.list ?? [];
+  const attentionItems = detail
+    ? [detail, ...listedItems.filter(it => detail.uid && it.uid ? detail.uid !== it.uid : detail.number == null || detail.number !== it.number)]
+    : listedItems;
   const needsYou = [];
-  if (items) {
-    for (const it of items.list) {
-      if (it.status === "needs_you" || it.question) {
-        needsYou.push({
-          number: it.number,
-          uid: it.uid,
-          title: it.title,
-          status: it.status,
-          eventId: it.question?.eventId ?? it.lastEventId,
-          gist: it.question?.gist ?? null,
-          decisions: it.question?.decisions ?? [],
-        });
-      }
+  for (const it of attentionItems) {
+    if (it.status === "needs_you" || it.question) {
+      needsYou.push({
+        number: it.number,
+        uid: it.uid,
+        title: it.title,
+        status: it.status,
+        eventId: it.question?.eventId ?? it.lastEventId,
+        gist: it.question?.gist ?? null,
+        decisions: it.question?.decisions ?? [],
+      });
     }
   }
 
@@ -664,18 +677,10 @@ function buildAttention({ items, work, worktrees, sources, coverage }) {
     coverageGaps.push(`hosts not covered on local check: ${names}`);
   }
 
-  const anyPrimarySucceeded = Boolean(items || work || worktrees);
-  let hasActiveWork = null;
-  if (anyPrimarySucceeded) {
-    const openItems = items
-      ? items.list.some((it) => it.status !== "done" && it.status !== "canceled")
-      : false;
-    const activeWorkers = work ? work.active.length > 0 : false;
-    const workingAgents = worktrees
-      ? worktrees.relevant.some((wt) => wt.status === "working" || wt.agents.some((a) => a.state === "working"))
-      : false;
-    hasActiveWork = openItems || activeWorkers || workingAgents;
-  }
+  const openItems = attentionItems.some(it => it.status !== "done" && it.status !== "canceled");
+  const activeWorkers = (work?.active.length ?? 0) > 0;
+  const workingAgents = worktrees?.relevant.some(wt => wt.status === "working" || wt.agents.some(a => a.state === "working"));
+  const hasActiveWork = openItems || activeWorkers || workingAgents ? true : coverage.complete && !itemStatusFilter ? false : null;
 
   const nextActions = [];
   for (const ny of needsYou) {
@@ -737,7 +742,16 @@ export async function collectOrcaStatus(opts, { cwd = process.cwd(), env = proce
     tasks.push(["item", runner(executable.command, itemShowArgs, runOpts)]);
   }
 
-  const resolved = await Promise.all(tasks.map(async ([name, promise]) => [name, await promise]));
+  const resolved = await Promise.all(tasks.map(async ([name, promise]) => {
+    const res = await promise;
+    if (!res.ok) return [name, res];
+    const result = res.result;
+    const valid = name === "item"
+      ? result?.item && typeof result.item === "object" && !Array.isArray(result.item)
+      : Array.isArray(result?.[name === "worktrees" ? "worktrees" : "items"]);
+    if (valid) return [name, res];
+    return [name, { ...res, ok: false, error: { code: "unexpected_payload", message: "Orca returned an invalid status result" } }];
+  }));
   const rawByName = Object.fromEntries(resolved);
 
   const sources = {};
@@ -779,7 +793,7 @@ export async function collectOrcaStatus(opts, { cwd = process.cwd(), env = proce
     missingSources,
   };
 
-  const attention = buildAttention({ items, work, worktrees, sources, coverage });
+  const attention = buildAttention({ items, item, work, worktrees, sources, coverage, itemStatusFilter: opts.status });
 
   const payload = {
     ok: status === "ok",
@@ -820,7 +834,7 @@ export function formatTextSummary(payload) {
     lines.push(`items: FAILED (${payload.sources.items?.error?.code}: ${payload.sources.items?.error?.message})`);
   }
   if (payload.work) {
-    lines.push(`work: total=${payload.work.totalCount} active=${payload.work.active.length} failed=${payload.work.failed.length} byState=${JSON.stringify(payload.work.countsByState)}`);
+    lines.push(`work: total=${payload.work.totalCount} active=${payload.work.active.length} failed=${payload.work.failedCount} byState=${JSON.stringify(payload.work.countsByState)}`);
   } else {
     lines.push(`work: FAILED (${payload.sources.work?.error?.code}: ${payload.sources.work?.error?.message})`);
   }
@@ -830,6 +844,10 @@ export function formatTextSummary(payload) {
     );
   } else {
     lines.push(`worktrees: FAILED (${payload.sources.worktrees?.error?.code}: ${payload.sources.worktrees?.error?.message})`);
+  }
+  if (payload.item?.item) {
+    const { number, uid, status, title } = payload.item.item;
+    lines.push(`item #${number ?? uid ?? payload.target.item}: ${sanitizeText(status, 80) || "unknown"}${title ? " " + title : ""}`);
   }
   if (payload.attention.coverageGaps.length) {
     for (const gap of payload.attention.coverageGaps) lines.push(`coverage-gap: ${gap}`);
