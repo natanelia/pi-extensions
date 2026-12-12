@@ -1,0 +1,21 @@
+{
+  "name": "@nat/pi-output",
+  "version": "0.1.0",
+  "description": "Pi extension for summarizing large final tool results with private readback.",
+  "license": "MIT",
+  "type": "module",
+  "files": [
+    "src"
+  ],
+  "pi": {
+    "extensions": [
+      "./src/index.ts"
+    ]
+  },
+  "peerDependencies": {
+    "@earendil-works/pi-coding-agent": ">=0.84.0"
+  },
+  "scripts": {
+    "test": "node --experimental-strip-types --test test/*.test.ts"
+  }
+}

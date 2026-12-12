@@ -12,12 +12,16 @@
     "url": "https://github.com/natanelia/pi-extensions/issues"
   },
   "type": "module",
+  "bin": {
+    "orca-status": "./scripts/orca-status.mjs"
+  },
   "workspaces": [
     "packages/*"
   ],
   "pi": {
     "extensions": [
       "./packages/pi-compact-at/src/index.ts",
+      "./packages/pi-output/src/index.ts",
       "./packages/pi-fast/src/index.ts",
       "./packages/pi-subagent/src/index.ts",
       "./packages/pi-model-tps/src/index.ts",
@@ -27,8 +31,9 @@
     ]
   },
   "scripts": {
+    "orca:status": "node scripts/orca-status.mjs",
     "typecheck": "tsc --noEmit",
-    "test": "node --experimental-strip-types --test packages/pi-model-tps/test/model-tps.test.ts packages/pi-compact-at/test/threshold.test.ts packages/pi-compact-at/test/handoff-archive.test.ts && npm run test -w @nat/pi-compact-tool-paths && npm run test -w @nat/pi-fast && npm run test -w @nat/pi-antigravity"
+    "test": "node --experimental-strip-types --test scripts/orca-status.test.mjs packages/pi-model-tps/test/model-tps.test.ts && npm run test -w @nat/pi-output && npm run test -w @nat/pi-compact-at && npm run test -w @nat/pi-compact-tool-paths && npm run test -w @nat/pi-fast && npm run test -w @nat/pi-antigravity"
   },
   "peerDependencies": {
     "@earendil-works/pi-ai": ">=0.84.0",
